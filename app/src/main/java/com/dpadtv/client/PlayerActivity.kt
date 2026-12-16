@@ -185,6 +185,10 @@ class PlayerActivity : Activity() {
     /** 上一次结算观看时长的时间点（elapsedRealtime，不受系统改时间影响） */
     private var watchLastTick = 0L
 
+    /** 已经跳过片头 / 片尾的播放地址：每集只跳一次 */
+    private var skipIntroDoneFor = ""
+    private var skipOutroDoneFor = ""
+
     private val saveTick = object : Runnable {
         override fun run() {
             persistProgress()
@@ -192,6 +196,45 @@ class PlayerActivity : Activity() {
             handler.postDelayed(this, SAVE_INTERVAL_MS)
         }
     }
+
+    /** 片头片尾跳过：每 500ms 看一眼位置，到点就跳。每集只跳一次，按地址记，不会来回弹 */
+    private val skipTick = object : Runnable {
+        override fun run() {
+            val p = player
+            if (p != null && !isLive && !hasError) {
+                val title = skipTitleKey()
+                val url = currentUrl()
+                val introMs = prefs.effectiveIntroSec(title) * 1000L
+                val outroMs = prefs.effectiveOutroSec(title) * 1000L
+                val pos = p.currentPosition
+                val dur = p.duration
+                val index = p.currentMediaItemIndex
+                if (introMs > 0L && pos < introMs && dur > introMs * 2 && skipIntroDoneFor != url) {
+                    skipIntroDoneFor = url
+                    p.seekTo(index, introMs)
+                    toast("已跳过片头 ${introMs / 1000} 秒")
+                } else if (outroMs > 0L && dur > 0L && dur - pos <= outroMs &&
+                    dur > outroMs * 2 && skipOutroDoneFor != url
+                ) {
+                    skipOutroDoneFor = url
+                    val next = index + 1
+                    if (prefs.autoNext && next in urls.indices) {
+                        toast("已跳过片尾，自动播放第 ${next + 1} 集")
+                        switchEpisode(next)
+                    } else {
+                        // 不自动连播：停在片尾前一点点，把操作栏亮出来让用户自己选
+                        p.seekTo(index, (dur - 300L).coerceAtLeast(0L))
+                        p.pause()
+                        showActions()
+                    }
+                }
+            }
+            handler.postDelayed(this, 500L)
+        }
+    }
+
+    /** 片头片尾标记按片名记：首页片名和采集站命中名哪个有值用哪个 */
+    private fun skipTitleKey(): String = seriesTitle.ifBlank { requestTitle }
 
     /**
      * 记「今天看了多久」。
@@ -802,6 +845,37 @@ class PlayerActivity : Activity() {
             player?.play()
             showActions()
         })
+        if (!isLive) {
+            // 片头片尾标记：播到片头/片尾结束时按一次，这部片以后自动跳
+            actionBar.addView(actionButton("记片头") {
+                val pos = player?.currentPosition ?: 0L
+                if (pos < 3_000L) {
+                    toast("片头还没播完，先播到片头结束再标记")
+                } else {
+                    val sec = (pos / 1000L).toInt()
+                    prefs.saveIntroSec(skipTitleKey(), sec)
+                    toast("已记住《${skipTitleKey()}》片头 $sec 秒，以后自动跳过")
+                }
+                showActions()
+            })
+            actionBar.addView(actionButton("记片尾") {
+                val p = player
+                val remain = if (p != null) p.duration - p.currentPosition else -1L
+                if (p == null || remain <= 0L || remain > 600_000L) {
+                    toast("片尾还没出来，播到片尾开始时再标记")
+                } else {
+                    val sec = (remain / 1000L).toInt()
+                    prefs.saveOutroSec(skipTitleKey(), sec)
+                    toast("已记住《${skipTitleKey()}》片尾 $sec 秒，以后自动跳过")
+                }
+                showActions()
+            })
+            actionBar.addView(actionButton("取消跳过") {
+                prefs.clearSkipMarks(skipTitleKey())
+                toast("已取消《${skipTitleKey()}》的片头片尾标记（全局设置仍然生效）")
+                showActions()
+            })
+        }
         actionBar.addView(actionButton("刷新") {
             player?.let {
                 it.seekTo(currentIndex, it.currentPosition)
@@ -1031,6 +1105,7 @@ class PlayerActivity : Activity() {
             toast("今天已经看满 ${prefs.dailyLimitMinutes} 分钟啦，看完这集就休息吧")
         }
         handler.postDelayed(saveTick, SAVE_INTERVAL_MS)
+        handler.post(skipTick)
         updatePlayPauseIcon()
         updateChrome()
         flashTitle()
@@ -2695,6 +2770,7 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(saveTick)
+        handler.removeCallbacks(skipTick)
         handler.removeCallbacks(uiTick)
         handler.removeCallbacks(hideUi)
         handler.removeCallbacks(speedTick)

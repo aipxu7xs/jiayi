@@ -2487,6 +2487,22 @@ class MainActivity : Activity() {
             }
         })
         c.addView(divider())
+        val skipOptions = listOf(0, 5, 10, 15, 30, 60, 90, 120)
+        val skipLabels = skipOptions.map { if (it == 0) "关" else "$it 秒" }
+        c.addView(settingRow("跳过片头", skipLabels[skipOptions.indexOf(prefs.skipIntroSec).coerceAtLeast(0)]) {
+            chooseOption("跳过片头（所有动画片通用）", skipLabels, skipOptions.indexOf(prefs.skipIntroSec).coerceAtLeast(0)) { i ->
+                prefs.skipIntroSec = skipOptions[i]
+                showPlaySettings()
+            }
+        })
+        c.addView(divider())
+        c.addView(settingRow("跳过片尾", skipLabels[skipOptions.indexOf(prefs.skipOutroSec).coerceAtLeast(0)]) {
+            chooseOption("跳过片尾（所有动画片通用）", skipLabels, skipOptions.indexOf(prefs.skipOutroSec).coerceAtLeast(0)) { i ->
+                prefs.skipOutroSec = skipOptions[i]
+                showPlaySettings()
+            }
+        })
+        c.addView(divider())
         c.addView(settingRow("续播起始位置", "超过 ${prefs.resumeThresholdSeconds} 秒") {
             chooseOption(
                 "续播起始位置",
@@ -4471,10 +4487,104 @@ class MainActivity : Activity() {
     /** 当前详情页对应的搜索结果，用于「换源 / 重试」原地重绘时比对请求是否已经过期 */
     private var openItem: SearchItem? = null
 
+    /** 详情页当前拿到的分集信息（测速结果回来时只改来源标签，不整页重画，免得焦点跳走） */
+    private var lastDetail: Detail? = null
+    /** 各来源测速结果：sourceUrl -> 结果。同一片名只测一次 */
+    private val sourceSpeeds = HashMap<String, SourceSpeed.Result>()
+    /** 已经测过速的片名；自动换过一次源后不再重复换，避免来回横跳 */
+    private var speedTestedFor = ""
+    private var speedAutoSwitched = false
+    /** 当前详情页「来源」那一行的胶囊：sourceUrl -> TextView，测速结果回来时原地改文字 */
+    private val sourceChips = LinkedHashMap<String, TextView>()
+
+    /** 来源胶囊上的文字：源名 + 测速结果（没测完显示「测速中…」） */
+    private fun sourceChipLabel(alt: SearchItem, current: Boolean, testing: Boolean): String {
+        val name = alt.sourceName.ifEmpty { "来源" }
+        val speed = sourceSpeeds[alt.sourceUrl]
+        val suffix = when {
+            speed != null -> speed.label
+            testing -> "测速中…"
+            else -> ""
+        }
+        return (if (current) "● " else "") + name + if (suffix.isEmpty()) "" else " · $suffix"
+    }
+
+    /**
+     * 换源测速：并发去每个来源拉第一集的第一个分片，量真实下载速率。
+     * 结果回来后原地改胶囊文字；如果最快的来源明显比当前来源快（快 30% 以上），
+     * 或者当前来源根本不可用，就自动换过去 —— 不用再手动一个个试。
+     * 每个片名只测一次、自动换也只换一次，用户手动点过来源之后不再自动换。
+     */
+    private fun startSourceSpeedTest(item: SearchItem, alternatives: List<SearchItem>) {
+        if (speedTestedFor == item.name) return
+        speedTestedFor = item.name
+        scope.launch {
+            val measured = withContext(Dispatchers.IO) {
+                val targets = alternatives.take(6)
+                val pool = java.util.concurrent.Executors.newFixedThreadPool(targets.size.coerceAtLeast(1))
+                try {
+                    val futures = targets.map { alt ->
+                        pool.submit(java.util.concurrent.Callable {
+                            val src = prefs.sources().firstOrNull { it.url == alt.sourceUrl }
+                                ?: SourceConfig(alt.sourceName, alt.sourceUrl)
+                            val eps = runCatching {
+                                if (prefs.serverUrl.isEmpty()) api.localDetail(alt.vodId, src).episodes
+                                else api.detail(alt.vodId, src).episodes
+                            }.getOrElse {
+                                runCatching { api.localDetail(alt.vodId, src).episodes }
+                                    .getOrDefault(emptyList())
+                            }
+                            val first = eps.firstOrNull()
+                            if (first.isNullOrBlank()) {
+                                android.util.Log.w("DpadTVSpeed", "${alt.sourceName} 没有分集地址 vodId=${alt.vodId}")
+                                SourceSpeed.Result(false, 0L, 0L)
+                            } else {
+                                // 分享页要先还原成真实流地址，否则量到的只是网页
+                                val real = runCatching { api.resolvePlayUrl(first) }.getOrDefault(first)
+                                android.util.Log.i("DpadTVSpeed", "${alt.sourceName} 测 ${real.take(120)}")
+                                SourceSpeed.measure(real)
+                            }
+                        })
+                    }
+                    targets.indices.associate { i ->
+                        val r = runCatching { futures[i].get() }
+                            .getOrDefault(SourceSpeed.Result(false, 0L, 0L))
+                        targets[i].sourceUrl to r
+                    }
+                } finally {
+                    pool.shutdownNow()
+                }
+            }
+            sourceSpeeds.putAll(measured)
+            if (currentScreen != "detail" || openItem != item) return@launch
+            alternatives.forEach { alt ->
+                sourceChips[alt.sourceUrl]?.text =
+                    sourceChipLabel(alt, alt.sourceUrl == item.sourceUrl, testing = false)
+            }
+            val best = alternatives
+                .mapNotNull { alt -> sourceSpeeds[alt.sourceUrl]?.takeIf { it.ok }?.let { alt to it } }
+                .maxByOrNull { it.second.bytesPerSec }
+            val cur = sourceSpeeds[item.sourceUrl]
+            val faster = best != null && best.first.sourceUrl != item.sourceUrl &&
+                (cur == null || !cur.ok || best.second.bytesPerSec > cur.bytesPerSec * 13 / 10)
+            if (!speedAutoSwitched && faster) {
+                speedAutoSwitched = true
+                toast("已自动选最快来源：${best!!.first.sourceName.ifEmpty { "最快来源" }}")
+                openDetail(best.first)
+            }
+        }
+    }
+
     private fun openDetail(item: SearchItem) {
+        if (openItem?.name != item.name) {
+            sourceSpeeds.clear()
+            speedTestedFor = ""
+            speedAutoSwitched = false
+        }
         openItem = item
         detailError = ""
         detailState = "loading"
+        lastDetail = null
         // 先出骨架：点一下立刻有反应。原来是先弹一个「正在获取详情…」的遮罩，
         // 网络慢时要盯着黑屏等一秒多，电视上体感很差。
         showDetail(item, null)
@@ -4496,6 +4606,7 @@ class MainActivity : Activity() {
                     showDetail(item, null)
                 } else {
                     detailState = ""
+                    lastDetail = detail
                     showDetail(item, detail)
                 }
             } catch (e: CancellationException) {
@@ -4650,6 +4761,7 @@ class MainActivity : Activity() {
         val alternatives = lastResults
             .filter { it.name == item.name }
             .distinctBy { it.sourceUrl }
+        sourceChips.clear()
         if (alternatives.size > 1) {
             val sourceRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -4664,14 +4776,16 @@ class MainActivity : Activity() {
             })
             alternatives.take(8).forEach { alt ->
                 val current = alt.sourceUrl == item.sourceUrl
-                sourceRow.addView(chip(
-                    (if (current) "● " else "") + alt.sourceName.ifEmpty { "来源" },
-                    active = current,
-                ) {
+                val chipView = chip(sourceChipLabel(alt, current, testing = true), active = current) {
                     if (!current) openDetail(alt)
-                })
+                }
+                sourceChips[alt.sourceUrl] = chipView
+                sourceRow.addView(chipView)
             }
             col.addView(hScroll(sourceRow))
+        }
+        if (detail != null && alternatives.size > 1) {
+            startSourceSpeedTest(item, alternatives)
         }
 
         // 集数还没到（加载中 / 失败）：给状态和重试，不占选集网格的位置

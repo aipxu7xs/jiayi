@@ -299,6 +299,32 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("resume_enabled", true)
         set(v) = sp.edit().putBoolean("resume_enabled", v).apply()
 
+    /** 全局跳过片头 / 片尾的秒数（0 = 不跳），所有动画片通用 */
+    var skipIntroSec: Int
+        get() = sp.getInt("skip_intro_sec", 0)
+        set(v) = sp.edit().putInt("skip_intro_sec", v.coerceIn(0, 600)).apply()
+
+    var skipOutroSec: Int
+        get() = sp.getInt("skip_outro_sec", 0)
+        set(v) = sp.edit().putInt("skip_outro_sec", v.coerceIn(0, 600)).apply()
+
+    /** 单片标记：播放时按一次「记片头 / 记片尾」记住位置，-1 表示这部片没单独标记 */
+    fun introSecOf(title: String): Int = sp.getInt("intro_sec:$title", -1)
+    fun outroSecOf(title: String): Int = sp.getInt("outro_sec:$title", -1)
+    fun saveIntroSec(title: String, sec: Int) {
+        sp.edit().putInt("intro_sec:$title", sec.coerceIn(0, 600)).apply()
+    }
+    fun saveOutroSec(title: String, sec: Int) {
+        sp.edit().putInt("outro_sec:$title", sec.coerceIn(0, 600)).apply()
+    }
+    fun clearSkipMarks(title: String) {
+        sp.edit().remove("intro_sec:$title").remove("outro_sec:$title").apply()
+    }
+
+    /** 实际生效的跳过秒数：单片标记优先，没有就用全局值 */
+    fun effectiveIntroSec(title: String): Int = introSecOf(title).let { if (it >= 0) it else skipIntroSec }
+    fun effectiveOutroSec(title: String): Int = outroSecOf(title).let { if (it >= 0) it else skipOutroSec }
+
     /** 进度超过这个秒数才续播（避免片头就被"续"到几秒处） */
     var resumeThresholdSeconds: Int
         get() = sp.getInt("resume_threshold", 5)
