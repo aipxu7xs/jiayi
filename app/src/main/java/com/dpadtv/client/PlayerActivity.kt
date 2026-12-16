@@ -611,7 +611,16 @@ class PlayerActivity : Activity() {
         val raw = urls[index]
         val api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
         resolverExecutor().execute {
-            val out = runCatching { api.resolvePlayUrl(raw) }.getOrDefault(raw)
+            val resolved = runCatching { api.resolvePlayUrl(raw) }.getOrDefault(raw)
+            // 剔除采集站注入的赌博广告分片（ppvod-ad-injected），孩子看的画面绝不能出现广告。
+            // 直播不走这条解析链；净化失败会自动回退原地址，不影响播放。
+            val out = if (!isLive && isDirectMediaUrl(resolved)) {
+                M3u8Sanitizer.sanitize(
+                    resolved,
+                    { u, ct, rt -> api.fetchText(u, ct, rt) },
+                    cacheDir,
+                )
+            } else resolved
             handler.post {
                 if (isFinishing || isDestroyed) return@post
                 resolvingIndices.remove(index)
@@ -651,7 +660,9 @@ class PlayerActivity : Activity() {
         prefs.saveEpisodeTotal(seriesTitle, episodes.size)
         prefs.saveEpisodeTotal(requestTitle, episodes.size)
         urls = episodes.toMutableList()
-        urlsResolved = BooleanArray(urls.size) { isDirectMediaUrl(urls[it]) }
+        // 点播即使已是 m3u8 直链也要走一遍解析：里面可能嵌着 ppvod 注入的广告分片，
+        // 必须经 M3u8Sanitizer 净化。直播不解析（地址走代理，且没有这种广告注入）。
+        urlsResolved = BooleanArray(urls.size) { isLive && isDirectMediaUrl(urls[it]) }
         currentIndex = startIndex.coerceIn(0, urls.lastIndex)
         populateActionBar()
         hasError = false

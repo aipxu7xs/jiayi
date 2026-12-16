@@ -82,6 +82,12 @@ android {
         buildConfigField("String", "DEFAULT_SUBS", "\"${localProps.getProperty("dpadtv.defaultSubscriptions") ?: ""}\"")
         // 第一选择的订阅（逗号分隔）：它的片源有结果就直接用，没结果再查其它源
         buildConfigField("String", "PRIORITY_SUBS", "\"${localProps.getProperty("dpadtv.prioritySubscriptions") ?: ""}\"")
+        // 内置 Tailscale 隧道：auth key 与目标地址从 local.properties 读，不入库
+        buildConfigField("String", "TS_AUTH_KEY", "\"${localProps.getProperty("dpadtv.tailscaleAuthKey") ?: ""}\"")
+        buildConfigField("String", "TS_REMOTE_HOST", "\"${localProps.getProperty("dpadtv.tailscaleRemoteHost") ?: ""}\"")
+        buildConfigField("long", "TS_REMOTE_PORT", (localProps.getProperty("dpadtv.tailscaleRemotePort") ?: "18096").toInt().toString() + "L")
+        buildConfigField("long", "TS_LOCAL_PORT", (localProps.getProperty("dpadtv.tailscaleLocalPort") ?: "38999").toInt().toString() + "L")
+        buildConfigField("String", "TS_HOSTNAME", "\"${localProps.getProperty("dpadtv.tailscaleHostname") ?: "jiayi-tv"}\"")
     }
 
     lint {
@@ -91,6 +97,8 @@ android {
 }
 
 dependencies {
+    // 内置 Tailscale 隧道（tsnet userspace WireGuard，无需 VpnService/root）
+    implementation(files("libs/tailnet.aar"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     // FileProvider（应用内更新把 APK 交给系统安装器，Android 7+ 不能用 file://）
     implementation("androidx.core:core:1.13.1")

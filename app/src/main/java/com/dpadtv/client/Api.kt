@@ -106,7 +106,15 @@ class HttpError(val status: Int, val body: String) : Exception("HTTP $status")
 
 class Api(baseUrl: String) {
 
-    val baseUrl: String = normalizeBase(baseUrl)
+    /** 服务器地址。运行时可切到内置隧道的本地端口（隧道掉线再切回公网）。 */
+    @Volatile
+    var baseUrl: String = normalizeBase(baseUrl)
+        private set
+
+    /** 隧道就绪/掉线时切换线路；置空表示无服务器（本地模式）。 */
+    fun updateBaseUrl(url: String) {
+        baseUrl = normalizeBase(url)
+    }
 
     companion object {
         /** 用户常漏写协议（如填 xiaonian.xin），自动补 https://，避免 "no protocol" */

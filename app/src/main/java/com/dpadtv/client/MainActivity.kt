@@ -58,6 +58,10 @@ class MainActivity : Activity() {
     private lateinit var api: Api
     private lateinit var imageLoader: ImageLoader
     private lateinit var root: FrameLayout
+    /** 内置 Tailscale 隧道（可选）：就绪后把 NAS 请求改走本地端口，失败静默回退公网。 */
+    private var tunnel: TunnelManager? = null
+    /** 未启用隧道时的公网/内网服务器地址，隧道掉线时回退到这里。 */
+    private var fallbackBaseUrl: String = ""
 
     /**
      * 首页强制置顶的 12 部动画。顺序固定，封面走内置资源，不依赖服务端推荐接口是否返回它们。
@@ -357,9 +361,20 @@ class MainActivity : Activity() {
         }
         UiSound.init(this)
         UiSound.enabled = prefs.soundEffects
-        api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
+        fallbackBaseUrl = prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL }
+        api = Api(fallbackBaseUrl)
         api.restoreCookie(prefs.cookie)
         imageLoader = ImageLoader(api, coverDiskDir())
+        // 内置隧道：若配置了 auth key，后台自动连接；就绪后线路切到本地端口，掉线回退公网。
+        if (BuildConfig.TS_AUTH_KEY.isNotBlank()) {
+            tunnel = TunnelManager(this).apply {
+                onStateChanged = { ready, _ ->
+                    val target = if (ready) localBaseUrl().ifEmpty { fallbackBaseUrl } else fallbackBaseUrl
+                    api.updateBaseUrl(target)
+                }
+                start()
+            }
+        }
         // 启动后台清理两天内没再看过的视频缓存（30 分钟内只扫一次）
         PlaybackCache.purgeExpiredAsync(this)
         // 先用上次存下来的清单（last-good）把置顶/公告/家长默认值落地，保证首页第一眼就是对的
@@ -393,6 +408,7 @@ class MainActivity : Activity() {
         forceDialog?.dismiss()
         forceDialog = null
         qrServer?.stop()
+        tunnel?.stop()
         scope.cancel()
         super.onDestroy()
     }
