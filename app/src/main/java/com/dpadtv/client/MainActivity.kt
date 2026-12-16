@@ -6000,13 +6000,6 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.TRANSPARENT)
         }
         val card = FrameLayout(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xFF2B2270.toInt(), 0xFF231B5A.toInt(), 0xFF1B1446.toInt()),
-            ).apply {
-                cornerRadius = dp(Ui.R_HERO).toFloat()
-                setStroke(dp(1), Ui.STROKE)
-            }
             clipToOutline = true
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
@@ -6016,10 +6009,31 @@ class MainActivity : Activity() {
                 }
             }
         }
+        // 焦点框直接画在这张卡自己的背景上（和海报卡同一套做法）：
+        // 以前叠在 outer 上用 InsetDrawable 描边，缩放时上下一亮、左右两侧被父容器裁掉，
+        // 看起来就像「框被砍了一刀」。改成画在卡片本体上，四边永远闭合、也不会跑偏。
+        fun paintHeroCard(focused: Boolean) {
+            card.background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0xFF2B2270.toInt(), 0xFF231B5A.toInt(), 0xFF1B1446.toInt()),
+            ).apply {
+                cornerRadius = dp(Ui.R_HERO).toFloat()
+                setStroke(dp(if (focused) 2 else 1), if (focused) Ui.ACCENT else Ui.STROKE)
+            }
+        }
+        paintHeroCard(false)
         outer.addView(card, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
-            setMargins(dp(2), dp(2), dp(2), dp(2))
-        })
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        outer.onFocusChangeListener = View.OnFocusChangeListener { _, hasFocus ->
+            paintHeroCard(hasFocus)
+            val z = if (hasFocus) dp(10).toFloat() else 0f
+            if (outer.isAttachedToWindow) {
+                outer.animate().translationZ(z)
+                    .setDuration(if (hasFocus) 150 else 110).start()
+            } else {
+                outer.translationZ = z
+            }
+        }
 
         // 右侧剧照：16:9 圆角缩略图
         val thumbW = dp(250)
@@ -6133,7 +6147,8 @@ class MainActivity : Activity() {
                 setPadding(0, dp(10), 0, 0)
             }
             meta.addView(TextView(this).apply {
-                text = if (episodeNo != null) "第 $episodeNo 集" else "上次看到"
+                // 上面那行已经写了「第 N 集 / 共 M 集」，这里只留「上次看到」，不再重复集号
+                text = "上次看到"
                 setTextSize(12f)
                 setTextColor(Ui.TEXT_DIM)
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -6169,11 +6184,6 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(10) })
 
-        applyFocusStyle(
-            outer, Color.TRANSPARENT,
-            focusScale = 1.02f, inset = 0,
-            focusedOutline = Ui.ACCENT, radiusDp = Ui.R_HERO,
-        )
         outer.setOnClickListener {
             UiSound.ok()
             if (entry != null) play(entry.playUrl, entry.title)
