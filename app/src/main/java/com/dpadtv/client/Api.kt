@@ -480,6 +480,62 @@ class Api(baseUrl: String) {
         return searchGroup(keyword, enabled.filterNot { it.url in priorityUrls }.take(4))
     }
 
+    /**
+     * 自动换源用：并发查全部启用源，不因为某个源先出结果就提前返回，限时收集尽可能多的候选。
+     * 和 localSearch 的区别：这里要的是「同片在所有源上的条目」，用来按顺序自动切换，
+     * 所以宁可多等一小会儿也要把其它源收进来；总耗时严格卡在 timeoutMs 内。
+     */
+    fun searchAll(
+        keyword: String,
+        sources: List<SourceConfig>,
+        timeoutMs: Long = 3_500,
+    ): SearchResult {
+        val enabled = sources.filter { it.enabled }
+        if (enabled.isEmpty()) return SearchResult(emptyList(), 0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(enabled.size.coerceAtMost(16))
+        return try {
+            val futures = enabled.map { src ->
+                pool.submit(java.util.concurrent.Callable { searchOne(keyword, src) })
+            }
+            val consumed = BooleanArray(futures.size)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var failures = 0
+            val collected = ArrayList<SearchItem>()
+            while (System.currentTimeMillis() < deadline) {
+                var pending = 0
+                for (i in futures.indices) {
+                    val f = futures[i]
+                    if (f.isDone && !f.isCancelled) {
+                        if (!consumed[i]) {
+                            consumed[i] = true
+                            val r = runCatching { f.get() }.getOrNull()
+                            if (r == null) {
+                                failures++
+                            } else {
+                                r.filter { it.name.contains(keyword) || keyword.contains(it.name) }
+                                    .forEach { item ->
+                                        if (collected.none { e -> e.vodId == item.vodId && e.sourceUrl == item.sourceUrl }) {
+                                            collected.add(item)
+                                        }
+                                    }
+                            }
+                        }
+                    } else {
+                        pending++
+                    }
+                }
+                if (pending == 0) break
+                Thread.sleep(50)
+            }
+            failures += futures.indices.count { !consumed[it] }
+            SearchResult(collected, failures)
+        } catch (e: Exception) {
+            SearchResult(emptyList(), enabled.size)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     /** 并发查一组源，谁先出结果用谁 */
     private fun searchGroup(keyword: String, candidates: List<SourceConfig>): SearchResult {
         if (candidates.isEmpty()) return SearchResult(emptyList(), 0)

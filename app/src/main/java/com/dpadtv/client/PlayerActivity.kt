@@ -76,10 +76,22 @@ class PlayerActivity : Activity() {
         /** 每一集 / 每个频道各自的标题，切台后片名跟着变 */
         const val EXTRA_ITEM_TITLES = "item_titles"
 
+        /** 当前播放对应的采集源标识：自动换源时用来跳过已经失败的源 */
+        const val EXTRA_VOD_ID = "vod_id"
+        const val EXTRA_SOURCE_URL = "source_url"
+        const val EXTRA_SOURCE_NAME = "source_name"
+
         private const val SAVE_INTERVAL_MS = 5_000L
         private const val HIDE_UI_DELAY_MS = 4_000L
         private const val HIDE_ACTIONS_DELAY_MS = 6_000L
         private const val TITLE_HOLD_MS = 3_000L
+
+        /** 自动换源：同一部片最多连续尝试的片源数（再多也会按序号跳过，不会死循环） */
+        private const val MAX_AUTO_SWITCH = 12
+        /** 自动换源：同时探测的候选源上限，以及等待单个源的预算 */
+        private const val MAX_CANDIDATE_PROBES = 12
+        private const val CANDIDATE_WAIT_MS = 9_000L
+        private const val PREFERRED_CANDIDATE_WAIT_MS = 2_000L
 
         /** 一集里第一次互动问答：播到 2 分钟；之后每 10 分钟一次 */
         private const val QUIZ_FIRST_MS = 120_000L
@@ -153,6 +165,23 @@ class PlayerActivity : Activity() {
 
     /** 首页直进模式：只有片名，进来后后台搜片源 */
     private var pendingTitle = ""
+    /** 当前播放来自哪个片源（首页直进 / 详情页传入），自动换源时用来避开已失败的源 */
+    private var currentVodId = ""
+    private var currentSourceUrl = ""
+    private var currentSourceName = ""
+    /** 自动换源：本轮已经试过（播放出错 / 解析失败 / 没有分集）的「源地址|vodId」 */
+    private val triedSources: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
+    /** 同一部片自动换源的连续次数，播放正常（STATE_READY）后清零 */
+    private var autoSwitchDepth = 0
+    private var autoSwitching = false
+    private var autoRetryCount = 0
+    /** 换源后要落到的播放位置；-1 表示没有指定（走续播逻辑） */
+    private var pendingStartPosition = -1L
+    /** 候选源列表缓存（同片名只搜一次，避免每次失败都等一轮搜索） */
+    @Volatile private var candidateTitleCached = ""
+    @Volatile private var candidatesCached: List<SourceCandidate> = emptyList()
+    /** 每次起播新剧集列表递增；旧列表上还在跑的解析结果据此作废，避免写进新源的分集 */
+    private var urlsGeneration = 0
     /** 每一集的地址是否已经是可直接播放的直链（.m3u8/.mp4）；分享页需要后台解析 */
     private var urlsResolved = BooleanArray(0)
     private val resolvingIndices = HashSet<Int>()
@@ -326,6 +355,9 @@ class PlayerActivity : Activity() {
         itemTitles = intent.getStringArrayListExtra(EXTRA_ITEM_TITLES)?.toList().orEmpty()
         coverUrl = intent.getStringExtra(EXTRA_COVER).orEmpty()
         pendingTitle = intent.getStringExtra(EXTRA_PENDING_TITLE).orEmpty()
+        currentVodId = intent.getStringExtra(EXTRA_VOD_ID).orEmpty()
+        currentSourceUrl = intent.getStringExtra(EXTRA_SOURCE_URL).orEmpty()
+        currentSourceName = intent.getStringExtra(EXTRA_SOURCE_NAME).orEmpty()
         fromStart = intent.getBooleanExtra(EXTRA_FROM_START, false)
         isLive = intent.getBooleanExtra(EXTRA_IS_LIVE, false)
         cookieHeader = intent.getStringExtra(EXTRA_COOKIE).orEmpty()
@@ -562,6 +594,7 @@ class PlayerActivity : Activity() {
         if (urls.isEmpty()) {
             if (pendingTitle.isNotEmpty()) {
                 seriesTitle = pendingTitle
+                requestTitle = pendingTitle
                 baseText = pendingTitle
                 titleText.text = pendingTitle
                 bufferingText.text = "正在加载片源…"
@@ -577,6 +610,257 @@ class PlayerActivity : Activity() {
     }
 
     /* ------------------------------------------------------------ 片源解析与起播 */
+
+    /** 自动换源用的一条候选：同一部片在某个采集源上的条目 */
+    private data class SourceCandidate(
+        val sourceName: String,
+        val sourceUrl: String,
+        val vodId: String,
+        val hitName: String,
+        val pic: String,
+    )
+
+    /** 已经选定的可播放源：候选 + 分集列表 + 要落的集数下标 */
+    private data class ResolvedSource(
+        val candidate: SourceCandidate,
+        val episodes: List<String>,
+        val index: Int,
+    )
+
+    private fun sourceKey(sourceUrl: String, vodId: String): String = "$sourceUrl|$vodId"
+
+    private fun apiInstance(): Api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
+
+    /** 取某个源某条片的分集：先走服务端详情，空/失败再直连采集站 */
+    private fun episodesOf(api: Api, vodId: String, src: SourceConfig): List<String> {
+        val viaServer = runCatching { api.detail(vodId, src).episodes }.getOrDefault(emptyList())
+        if (viaServer.isNotEmpty()) return viaServer
+        return runCatching { api.localDetail(vodId, src).episodes }.getOrDefault(emptyList())
+    }
+
+    private fun isSeriesHit(s: SearchItem): Boolean =
+        Regex("集|完结|连载").containsMatchIn(s.remarks) ||
+            Regex("第.{1,3}季|全\\d+集|TV版|动画").containsMatchIn(s.name)
+
+    /**
+     * 收集同一部片在所有启用片源里的候选（后台线程调用）。
+     * 顺序：包内预置（精确 vodId）→ 优先源搜索（NAS）→ 其它源本地搜索 → 服务端聚合搜索兜底；
+     * 同一档里完全同名 > 剧集动画特征 > 名称最短，防止把真人电影当成动画片。
+     */
+    private fun collectCandidates(title: String): List<SourceCandidate> {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return emptyList()
+        val all = prefs.sources().filter { it.enabled }
+        if (all.isEmpty()) return emptyList()
+        val api = apiInstance()
+        val priorityUrls = prefs.prioritySourceUrlSet()
+        val out = ArrayList<SourceCandidate>()
+        val seen = HashSet<String>()
+        fun add(sourceName: String, sourceUrl: String, vodId: String, hitName: String, pic: String) {
+            if (vodId.isBlank() || sourceUrl.isBlank()) return
+            if (!seen.add(sourceKey(sourceUrl, vodId))) return
+            out.add(SourceCandidate(sourceName, sourceUrl, vodId, hitName, pic))
+        }
+
+        // 1）包内预置：置顶动画的片源和 vodId 已经写死，最精准
+        val preset = runCatching { PinnedData.find(this, cleanTitle) }.getOrNull()
+        if (preset != null) {
+            for (ps in preset.sources) {
+                val src = all.firstOrNull { it.url == ps.url } ?: continue
+                add(src.name, ps.url, ps.vodId, preset.title, "")
+            }
+        }
+
+        // 2）搜索：并发直连所有启用源（优先源排前面），限时 3.5 秒收候选，不串行等服务端聚合
+        val ordered = all.sortedBy { if (it.url in priorityUrls) 0 else 1 }
+        val hits = runCatching { api.searchAll(cleanTitle, ordered, 3_500).items }.getOrDefault(emptyList())
+        val merged = hits
+            .filter { it.name.contains(cleanTitle) || cleanTitle.contains(it.name) }
+            .distinctBy { sourceKey(it.sourceUrl, it.vodId) }
+            .sortedWith(
+                compareBy<SearchItem>(
+                    { if (it.name.trim() == cleanTitle) 0 else 1 },
+                    { if (isSeriesHit(it)) 0 else 1 },
+                    { it.name.length },
+                ),
+            )
+        for (it in merged) {
+            val src = all.firstOrNull { s -> s.url == it.sourceUrl }
+            add(src?.name ?: it.sourceName, it.sourceUrl, it.vodId, it.name, it.pic)
+        }
+        return out
+    }
+
+    /** 取片名对应的候选列表；搜到过就缓存，避免每次自动换源都重新等一轮搜索 */
+    private fun candidatesFor(title: String): List<SourceCandidate> {
+        val key = title.trim()
+        if (key.isEmpty()) return emptyList()
+        if (key == candidateTitleCached && candidatesCached.isNotEmpty()) return candidatesCached
+        val list = runCatching { collectCandidates(key) }.getOrDefault(emptyList())
+        if (list.isNotEmpty()) {
+            candidatesCached = list
+            candidateTitleCached = key
+        }
+        return list
+    }
+
+    /**
+     * 按片名并发探测候选源，返回第一个真正能出分集的源（后台线程调用）。
+     * 所有候选同时开跑：排序靠前的（预置/同名优先）只要在短时间内返回就用它，
+     * 否则谁先给出可用分集就用谁 —— 自动换源不能让用户对着缓冲圈干等。
+     * 没有可用分集的源会记进 triedSources，下一轮不再重复尝试。
+     */
+    private fun resolvePlayableSource(title: String, wantIndex: Int): ResolvedSource? {
+        val list = candidatesFor(title)
+        if (list.isEmpty()) return null
+        val takes = list.filter { sourceKey(it.sourceUrl, it.vodId) !in triedSources }
+            .take(MAX_CANDIDATE_PROBES)
+        if (takes.isEmpty()) return null
+        val all = prefs.sources().filter { it.enabled }
+        val api = apiInstance()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(takes.size.coerceAtMost(6))
+        val ec = java.util.concurrent.ExecutorCompletionService<Pair<SourceCandidate, List<String>>>(pool)
+        val preferredKeys = takes.take(3).map { sourceKey(it.sourceUrl, it.vodId) }.toSet()
+        try {
+            for (c in takes) {
+                ec.submit(java.util.concurrent.Callable {
+                    val src = all.firstOrNull { it.url == c.sourceUrl } ?: SourceConfig(c.sourceName, c.sourceUrl)
+                    c to runCatching { episodesOf(api, c.vodId, src) }.getOrDefault(emptyList())
+                })
+            }
+            var chosen: Pair<SourceCandidate, List<String>>? = null
+            var fallback: Pair<SourceCandidate, List<String>>? = null
+            val start = System.currentTimeMillis()
+            var received = 0
+            while (received < takes.size) {
+                val elapsed = System.currentTimeMillis() - start
+                if (elapsed >= CANDIDATE_WAIT_MS) break
+                val wait = if (fallback == null) CANDIDATE_WAIT_MS - elapsed
+                else (PREFERRED_CANDIDATE_WAIT_MS - elapsed).coerceAtLeast(1L)
+                val f = ec.poll(wait, java.util.concurrent.TimeUnit.MILLISECONDS) ?: break
+                received++
+                val r = runCatching { f.get() }.getOrNull() ?: continue
+                val key = sourceKey(r.first.sourceUrl, r.first.vodId)
+                if (r.second.isEmpty()) {
+                    triedSources.add(key)
+                    continue
+                }
+                // 要落的集在这个源里不存在（集数更少）：跳过，继续找集数够的源
+                if (wantIndex > 0 && wantIndex >= r.second.size) continue
+                if (key in preferredKeys) {
+                    chosen = r
+                    break
+                }
+                if (fallback == null) fallback = r
+            }
+            if (chosen == null) chosen = fallback
+            val hit = chosen ?: return null
+            return ResolvedSource(
+                candidate = hit.first,
+                episodes = hit.second,
+                index = wantIndex.coerceIn(0, hit.second.lastIndex),
+            )
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /**
+     * 全自动换源：当前源播放出错 / 解析失败 / 没有分集时静默切到同片的其它片源，
+     * 保持当前集数与播放进度，不需要用户按任何键。
+     * 全部候选都试完仍不行 → 进入后台自动重试（见 scheduleAutoRetry）。
+     */
+    private fun autoSwitchSource(preferIndex: Int, preferPosMs: Long = -1L) {
+        if (isLive || autoSwitching || isFinishing || isDestroyed) return
+        if (currentVodId.isNotEmpty() || currentSourceUrl.isNotEmpty()) {
+            triedSources.add(sourceKey(currentSourceUrl, currentVodId))
+        }
+        val title = requestTitle.ifBlank { seriesTitle }.trim()
+        val wantIndex = preferIndex.coerceAtLeast(0)
+        val pos = if (preferPosMs >= 0L) preferPosMs
+        else player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        if (title.isEmpty() || autoSwitchDepth >= MAX_AUTO_SWITCH) {
+            scheduleAutoRetry()
+            return
+        }
+        autoSwitching = true
+        autoSwitchDepth++
+        hasError = true
+        bufferingBox.visibility = View.VISIBLE
+        bufferingSpinner.visibility = View.VISIBLE
+        bufferingText.text = "正在自动切换片源…"
+        speedText.visibility = View.GONE
+        handler.removeCallbacks(speedTick)
+        android.util.Log.i(
+            "DpadTVSwitch",
+            "自动换源：title=$title idx=$wantIndex pos=$pos from=${currentSourceName.ifEmpty { currentSourceUrl }} depth=$autoSwitchDepth",
+        )
+        Thread {
+            val resolved = runCatching { resolvePlayableSource(title, wantIndex) }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                autoSwitching = false
+                if (resolved == null) {
+                    scheduleAutoRetry()
+                    return@runOnUiThread
+                }
+                val c = resolved.candidate
+                autoRetryCount = 0
+                currentVodId = c.vodId
+                currentSourceUrl = c.sourceUrl
+                currentSourceName = c.sourceName
+                if (c.hitName.isNotEmpty()) seriesTitle = c.hitName
+                if (c.pic.isNotEmpty()) coverUrl = c.pic
+                android.util.Log.i(
+                    "DpadTVSwitch",
+                    "换源成功：${c.sourceName.ifEmpty { c.sourceUrl }} vodId=${c.vodId} 共${resolved.episodes.size}集 → 第${resolved.index + 1}集 @${pos}ms",
+                )
+                pendingStartPosition = if (pos > 1_500L) pos else 0L
+                beginPlayback(resolved.episodes, resolved.index)
+            }
+        }.start()
+    }
+
+    private val autoRetryRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || isLive) return
+            if (autoSwitching) {
+                handler.postDelayed(this, 1_500L)
+                return
+            }
+            val p = player
+            if (p != null && !hasError && p.isPlaying) return
+            // 新一轮：清掉上一轮失败的记录，同样的源可能只是刚才网络抖了一下
+            triedSources.clear()
+            autoSwitchDepth = 0
+            // 候选列表可能因订阅刷新过期：清空让下一轮重新搜
+            candidateTitleCached = ""
+            candidatesCached = emptyList()
+            autoSwitchSource(currentIndex, pendingStartPosition.coerceAtLeast(0L))
+        }
+    }
+
+    /** 所有源都暂时不可用：画面给出状态，后台按退避间隔自动重试，不需要用户操作 */
+    private fun scheduleAutoRetry() {
+        if (isFinishing || isDestroyed || isLive) return
+        handler.removeCallbacks(autoRetryRunnable)
+        autoRetryCount++
+        val delay = when {
+            autoRetryCount <= 2 -> 1_500L
+            autoRetryCount <= 5 -> 4_000L
+            else -> 10_000L
+        }
+        hasError = true
+        bufferingBox.visibility = View.VISIBLE
+        bufferingSpinner.visibility = View.VISIBLE
+        bufferingText.text = "片源加载失败，正在自动重试…"
+        speedText.visibility = View.GONE
+        titleText.visibility = View.VISIBLE
+        titleText.text = (seriesTitle.ifBlank { requestTitle }).ifBlank { "正在播放" }
+        titleText.setTextColor(Ui.TEXT)
+        updateChrome()
+        handler.postDelayed(autoRetryRunnable, delay)
+    }
 
     /** 分享页等非直链的地址不算可播，需要再抓一次页面换出 m3u8 */
     private fun isDirectMediaUrl(url: String): Boolean {
@@ -609,7 +893,8 @@ class PlayerActivity : Activity() {
         }
         if (!resolvingIndices.add(index)) return
         val raw = urls[index]
-        val api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
+        val gen = urlsGeneration
+        val api = apiInstance()
         resolverExecutor().execute {
             val resolved = runCatching { api.resolvePlayUrl(raw) }.getOrDefault(raw)
             // 剔除采集站注入的赌博广告分片（ppvod-ad-injected），孩子看的画面绝不能出现广告。
@@ -623,6 +908,8 @@ class PlayerActivity : Activity() {
             } else resolved
             handler.post {
                 if (isFinishing || isDestroyed) return@post
+                // 期间已经换源/换了整季列表：这次结果属于旧源，丢弃
+                if (gen != urlsGeneration) return@post
                 resolvingIndices.remove(index)
                 val ok = index in urls.indices && isDirectMediaUrl(out)
                 if (ok) {
@@ -652,9 +939,14 @@ class PlayerActivity : Activity() {
 
     private fun beginPlayback(episodes: List<String>, startIndex: Int) {
         if (episodes.isEmpty()) {
-            showFatalMessage("没有可播放的地址\n按返回键换一个")
+            if (isLive) showFatalMessage("没有可播放的地址") else autoSwitchSource(startIndex, 0L)
             return
         }
+        // 换了一整季列表：作废旧列表上还在跑的解析任务
+        urlsGeneration++
+        resolvingIndices.clear()
+        resolvingCallbacks.clear()
+        pendingSwitchToken = null
         // 记下总集数：首页「继续看」大卡要写「第 6 集 / 共 26 集」。
         // 首页片名和采集站命中名可能不同，两个都记，首页按自己的片名才查得到。
         prefs.saveEpisodeTotal(seriesTitle, episodes.size)
@@ -671,13 +963,19 @@ class PlayerActivity : Activity() {
         titleText.text = baseText
         bufferingText.text = "正在加载本集…"
         bufferingBox.visibility = View.VISIBLE
+        bufferingSpinner.visibility = View.VISIBLE
         preResolveEpisodes(currentIndex)
+        val startPos = pendingStartPosition
         ensureEpisodeResolved(currentIndex) { ok ->
             if (isFinishing || isDestroyed) return@ensureEpisodeResolved
-            if (!ok) {
-                showFatalMessage("播放地址解析失败\n按返回键换一个")
-            } else {
+            if (ok) {
                 setupPlayerAndPlay()
+            } else if (!isLive) {
+                // 这个源这一集解析不出来：自动换下一个源，位置保持
+                pendingStartPosition = startPos
+                autoSwitchSource(currentIndex, startPos.coerceAtLeast(0L))
+            } else {
+                showFatalMessage("播放地址解析失败")
             }
         }
     }
@@ -685,6 +983,11 @@ class PlayerActivity : Activity() {
     /** 切集：已解析好的直接 seek；还没解析完的先显示缓冲中，解析完自动跳过去 */
     private fun switchEpisode(index: Int, positionMs: Long = 0L) {
         if (index !in urls.indices) return
+        if (index != currentIndex) {
+            // 用户主动换了一集：给当前源一次重新证明自己的机会（上次可能只是那一集解析失败）
+            triedSources.remove(sourceKey(currentSourceUrl, currentVodId))
+            autoSwitchDepth = 0
+        }
         val p = player
         if (urlsResolved.getOrElse(index) { false }) {
             pendingSwitchToken = null
@@ -704,7 +1007,7 @@ class PlayerActivity : Activity() {
             if (isFinishing || isDestroyed) return@ensureEpisodeResolved
             if (!ok) {
                 bufferingBox.visibility = View.GONE
-                toast("这一集暂时解析失败，换一集试试")
+                if (!isLive) autoSwitchSource(index, 0L) else toast("这一集暂时解析失败，换一集试试")
                 return@ensureEpisodeResolved
             }
             val exo = player
@@ -715,117 +1018,38 @@ class PlayerActivity : Activity() {
         }
     }
 
-    /** 首页直进模式：立刻显示播放器页面，后台按片名搜片源、取详情，再交给分集解析 */
+    /** 首页直进模式：立刻显示播放器页面，后台按片名找第一个能出分集的片源，再交给分集解析 */
     private fun resolvePendingTitle(title: String) {
         val sources = prefs.sources().filter { it.enabled }
         if (sources.isEmpty()) {
-            showFatalMessage("请让家长在设置里配置片源\n按返回键返回")
+            showFatalMessage("请让家长在设置里配置片源")
             return
         }
         Thread {
-            var episodes: List<String> = emptyList()
-            var hitName = title
-            var hitPic = ""
-            var errMsg = ""
-            try {
-                val api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
-                val priorityUrls = prefs.prioritySourceUrlSet()
-                // 选片优先级：完全同名 > 剧集动画 > 名称最短（防止把真人电影当成动画片）
-                val pickHit = { items: List<SearchItem> ->
-                    val related = items.filter { it.name.contains(title) || title.contains(it.name) }
-                    val isSeries = { s: SearchItem ->
-                        Regex("集|完结|连载").containsMatchIn(s.remarks) ||
-                            Regex("第.{1,3}季|全\\d+集|TV版|动画").containsMatchIn(s.name)
-                    }
-                    related.firstOrNull { it.name.trim() == title.trim() }
-                        ?: related.firstOrNull(isSeries)
-                        ?: related.minByOrNull { it.name.length }
-                }
-                val episodesOf = { vodId: String, src: SourceConfig ->
-                    runCatching { api.detail(vodId, src).episodes }
-                        .getOrElse { runCatching { api.localDetail(vodId, src).episodes }.getOrDefault(emptyList()) }
-                }
-
-                // 0）第一选择的源（NAS）：有数据就用它，没有再往下走
-                if (priorityUrls.isNotEmpty()) {
-                    val only = sources.filter { it.url in priorityUrls }
-                    if (only.isNotEmpty()) {
-                        val hit = pickHit(runCatching { api.localSearch(title, only, priorityUrls).items }
-                            .getOrDefault(emptyList()))
-                        if (hit != null) {
-                            val src = only.firstOrNull { it.url == hit.sourceUrl }
-                                ?: SourceConfig(hit.sourceName, hit.sourceUrl)
-                            val eps = episodesOf(hit.vodId, src)
-                            if (eps.isNotEmpty()) {
-                                episodes = eps
-                                hitName = hit.name
-                                hitPic = hit.pic
-                            }
-                        }
-                    }
-                }
-
-                // 1）包内预置：置顶动画的片源和 vodId 已经写死在包里，直接取分集，不用全网搜
-                if (episodes.isEmpty()) {
-                    val preset = PinnedData.find(this, title)
-                    if (preset != null) {
-                        for (ps in preset.sources) {
-                            // 只用家长启用中的源：预置里停用的源跳过，全部不可用再回退搜索
-                            val src = sources.firstOrNull { it.url == ps.url } ?: continue
-                            val eps = episodesOf(ps.vodId, src)
-                            if (eps.isNotEmpty()) {
-                                episodes = eps
-                                hitName = preset.title
-                                break
-                            }
-                        }
-                        android.util.Log.i(
-                            "DpadTVPins",
-                            "预置命中「$title」：${if (episodes.isEmpty()) "全部不可用，回退搜索" else "${episodes.size} 集"}",
-                        )
-                    }
-                }
-
-                // 2）兜底：现场搜片源（先 App 直连采集站，服务端聚合放最后）
-                if (episodes.isEmpty()) {
-                    var items = runCatching { api.localSearch(title, sources, priorityUrls).items }
-                        .getOrDefault(emptyList())
-                    if (items.isEmpty()) {
-                        items = runCatching { api.search(title, sources).items }
-                            .getOrDefault(emptyList())
-                    }
-                    val hit = pickHit(items)
-                    if (hit != null) {
-                        hitName = hit.name
-                        hitPic = hit.pic
-                        val src = sources.firstOrNull { it.url == hit.sourceUrl }
-                            ?: SourceConfig(hit.sourceName, hit.sourceUrl)
-                        episodes = episodesOf(hit.vodId, src)
-                    }
-                }
-            } catch (e: Exception) {
-                errMsg = e.message ?: "网络错误"
-            }
+            val resolved = runCatching { resolvePlayableSource(title, 0) }.getOrNull()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (episodes.isEmpty()) {
-                    showFatalMessage(
-                        if (errMsg.isNotEmpty()) "加载片源失败：$errMsg\n按返回键重试"
-                        else "没找到「$title」的片源\n按返回键换一个",
-                    )
-                } else {
-                    seriesTitle = hitName
-                    if (hitPic.isNotEmpty()) coverUrl = hitPic
-                    if (urls.size <= 1) {
-                        itemTitles = List(episodes.size) { "第${it + 1}集" }
-                    }
-                    beginPlayback(episodes, 0)
+                if (resolved == null) {
+                    // 一个源都没出分集：不让人手动返回重选，后台自动重试
+                    scheduleAutoRetry()
+                    return@runOnUiThread
                 }
+                val c = resolved.candidate
+                currentVodId = c.vodId
+                currentSourceUrl = c.sourceUrl
+                currentSourceName = c.sourceName
+                seriesTitle = c.hitName.ifEmpty { title }
+                if (c.pic.isNotEmpty()) coverUrl = c.pic
+                if (urls.size <= 1) {
+                    itemTitles = List(resolved.episodes.size) { "第${it + 1}集" }
+                }
+                pendingStartPosition = -1L
+                beginPlayback(resolved.episodes, resolved.index)
             }
         }.start()
     }
 
-    /** 还没进到正常播放就失败的提示：停在播放器页面中央，按返回键回首页换一个 */
+    /** 还没进到正常播放就失败的提示：停在播放器页面中央 */
     private fun showFatalMessage(msg: String) {
         hasError = true
         bufferingSpinner.visibility = View.GONE
@@ -944,7 +1168,10 @@ class PlayerActivity : Activity() {
     }
 
     private fun setupPlayerAndPlay() {
-        if (player != null) return
+        if (player != null) {
+            applyMediaItemsToExistingPlayer()
+            return
+        }
         bufferingText.text = "缓冲中…"
         bufferingSpinner.visibility = View.VISIBLE
         bufferingBox.visibility = View.VISIBLE
@@ -1045,7 +1272,13 @@ class PlayerActivity : Activity() {
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
-                        if (playbackState == Player.STATE_READY) liveRetry = 0
+                        if (playbackState == Player.STATE_READY) {
+                            liveRetry = 0
+                            // 真的播起来了：自动换源/自动重试的计数清零，下次再出问题还能重新自动选源
+                            autoSwitchDepth = 0
+                            autoRetryCount = 0
+                            handler.removeCallbacks(autoRetryRunnable)
+                        }
                         val buffering = playbackState == Player.STATE_BUFFERING
                         bufferingBox.visibility = if (buffering) View.VISIBLE else View.GONE
                         speedText.visibility = View.GONE
@@ -1104,6 +1337,17 @@ class PlayerActivity : Activity() {
                             }, delay)
                             return
                         }
+                        if (!isLive) {
+                            // 点播出错（源失效/404/超时/编码不支持）：不做任何提示，静默换到同片的其它源，
+                            // 并保持当前集数和播放位置。换源也失败会自动重试。
+                            val pos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                            android.util.Log.i(
+                                "DpadTVSwitch",
+                                "播放出错 ${error.errorCodeName}，自动换源，ep=${currentIndex + 1} pos=$pos",
+                            )
+                            autoSwitchSource(currentIndex, pos)
+                            return
+                        }
                         showPlaybackError(error)
                     }
 
@@ -1121,38 +1365,44 @@ class PlayerActivity : Activity() {
                         return false
                     }
 
-                    /** 直播重连次数用尽（或点播出错）：把错误摆到画面上 */
+                    /** 直播重连次数用尽（或直播解码失败）：把错误摆到画面上 */
                     private fun showPlaybackError(error: PlaybackException) {
                         val msg = when {
                             error.errorCodeName.contains("DECODER", true) ->
                                 "解码失败：这个片源可能是 H.265 / 不支持的编码"
-                            // 直播重试 8 次都连不上，基本就是台挂了/被地区限制，别甩错误码给用户。
+                            // 直播重试 3 次都连不上，基本就是台挂了/被地区限制，别甩错误码给用户。
                             // 带上频道名，用户才知道是哪个台的问题，切走了也认得回来
                             isLive -> "${nameOf(currentIndex)} 线路不可用 · 左右键换台 / 返回选台"
-                            else -> "播放失败：${error.errorCodeName}"
+                            else -> "播放暂时不可用，正在自动重试…"
                         }
                         hasError = true
-                        // 直播已经有左右键切台，不再提「按菜单键换集」
-                        baseText = if (isLive) msg else "$msg  ·  按菜单键换集或换源"
+                        baseText = msg
                         titleText.text = baseText
-                        titleText.setTextColor(Ui.DANGER)
-                        bufferingBox.visibility = View.GONE
+                        titleText.setTextColor(if (isLive) Ui.DANGER else Ui.TEXT)
+                        bufferingBox.visibility = if (isLive) View.GONE else View.VISIBLE
                         speedText.visibility = View.GONE
                         updateChrome()
-                        // 出错时把操作栏顶出来：用户不用先摸索按键就能换下一集
-                        showActions()
+                        if (isLive) showActions() else scheduleAutoRetry()
                     }
                 })
 
                 val items = urls.map { liveItem(it) }
                 // 「从头播放」要真的从头：清掉这一集的历史进度，否则下次还会续播
                 if (fromStart) prefs.clearProgress(currentUrl())
+                // 自动换源时会带上指定位置（pendingStartPosition），优先用它
+                val forced = pendingStartPosition
+                pendingStartPosition = -1L
                 // 直播没有「上次位置」这回事，别弹「从上次位置继续」
                 val resume = if (!isLive && prefs.resumeEnabled && !fromStart) prefs.progressOf(currentUrl()) else 0L
                 val threshold = prefs.resumeThresholdSeconds * 1000L
-                exo.setMediaItems(items, currentIndex, if (resume > threshold) resume else 0L)
+                val startAt = when {
+                    forced >= 0L -> forced
+                    resume > threshold -> resume
+                    else -> 0L
+                }
+                exo.setMediaItems(items, currentIndex, startAt)
                 exo.prepare()
-                if (resume > threshold) {
+                if (forced < 0L && resume > threshold) {
                     toast("从上次位置继续（${formatTime(resume)}）")
                 }
                 exo.playWhenReady = true
@@ -1170,6 +1420,43 @@ class PlayerActivity : Activity() {
         }
         handler.postDelayed(saveTick, SAVE_INTERVAL_MS)
         handler.post(skipTick)
+        updatePlayPauseIcon()
+        updateChrome()
+        flashTitle()
+    }
+
+    /**
+     * 自动换源后复用已有播放器：只替换媒体列表，从之前的位置/集数接着播，
+     * 不再重建 ExoPlayer（重开会黑屏一下、多一次解码器初始化）。
+     */
+    private fun applyMediaItemsToExistingPlayer() {
+        val exo = player ?: return
+        bufferingText.text = "缓冲中…"
+        bufferingSpinner.visibility = View.VISIBLE
+        bufferingBox.visibility = View.VISIBLE
+        speedText.visibility = View.GONE
+        handler.removeCallbacks(autoRetryRunnable)
+        // 「从头播放」要真的从头：清掉这一集的历史进度
+        if (fromStart) prefs.clearProgress(currentUrl())
+        val forced = pendingStartPosition
+        pendingStartPosition = -1L
+        val startAt = if (forced >= 0L) {
+            forced
+        } else {
+            val resume = if (!isLive && prefs.resumeEnabled && !fromStart) prefs.progressOf(currentUrl()) else 0L
+            val threshold = prefs.resumeThresholdSeconds * 1000L
+            if (resume > threshold) resume else 0L
+        }
+        exo.setPlaybackSpeed(if (isLive) 1f else prefs.playbackSpeed)
+        exo.pauseAtEndOfMediaItems = !prefs.autoNext
+        exo.setMediaItems(urls.map { liveItem(it) }, currentIndex, startAt)
+        exo.prepare()
+        exo.playWhenReady = true
+        // 换源成功：问答计时重新开始，避免带着旧源的播放时长
+        quizPlayedMs = 0L
+        quizLastPos = -1L
+        if (quizShowing) dismissQuiz(false)
+        updateSpeedAction()
         updatePlayPauseIcon()
         updateChrome()
         flashTitle()

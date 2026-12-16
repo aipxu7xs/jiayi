@@ -4603,6 +4603,8 @@ class MainActivity : Activity() {
     private var speedAutoSwitched = false
     /** 当前详情页「来源」那一行的胶囊：sourceUrl -> TextView，测速结果回来时原地改文字 */
     private val sourceChips = LinkedHashMap<String, TextView>()
+    /** 详情页自动换源：当前片名已经自动尝试过的来源（「源地址|vodId」），避免来回横跳 */
+    private val detailAutoTried = HashSet<String>()
 
     /** 来源胶囊上的文字：源名 + 测速结果（没测完显示「测速中…」） */
     private fun sourceChipLabel(alt: SearchItem, current: Boolean, testing: Boolean): String {
@@ -4676,10 +4678,24 @@ class MainActivity : Activity() {
                 (cur == null || !cur.ok || best.second.bytesPerSec > cur.bytesPerSec * 13 / 10)
             if (!speedAutoSwitched && faster) {
                 speedAutoSwitched = true
-                toast("已自动选最快来源：${best!!.first.sourceName.ifEmpty { "最快来源" }}")
+                // 静默自动切到最快来源，不弹提示、不需要用户任何操作
+                android.util.Log.i("DpadTVSpeed", "自动切到最快来源：${best!!.first.sourceName} ${best.first.sourceUrl}")
                 openDetail(best.first)
             }
         }
+    }
+
+    /** 详情页这条来源没有分集/请求失败时，自动换同片的其它来源；全部试完返回 false */
+    private fun tryNextDetailSource(item: SearchItem): Boolean {
+        val alternatives = lastResults
+            .filter { it.name == item.name }
+            .distinctBy { it.sourceUrl }
+        val next = alternatives.firstOrNull {
+            detailAutoTried.add("${it.sourceUrl}|${it.vodId}")
+        } ?: return false
+        android.util.Log.i("DpadTVSpeed", "「${item.name}」来源 ${item.sourceName} 不可用，自动换到 ${next.sourceName}")
+        scope.launch { openDetail(next) }
+        return true
     }
 
     private fun openDetail(item: SearchItem) {
@@ -4687,7 +4703,9 @@ class MainActivity : Activity() {
             sourceSpeeds.clear()
             speedTestedFor = ""
             speedAutoSwitched = false
+            detailAutoTried.clear()
         }
+        detailAutoTried.add("${item.sourceUrl}|${item.vodId}")
         openItem = item
         detailError = ""
         detailState = "loading"
@@ -4708,6 +4726,7 @@ class MainActivity : Activity() {
                 // 用户可能已经按返回或换了来源（data class 的相等性刚好够用）
                 if (currentScreen != "detail" || openItem != item) return@launch
                 if (detail.episodes.isEmpty()) {
+                    if (tryNextDetailSource(item)) return@launch
                     detailState = "error"
                     detailError = "这个来源没有可播放地址"
                     showDetail(item, null)
@@ -4720,6 +4739,7 @@ class MainActivity : Activity() {
                 return@launch
             } catch (e: Exception) {
                 if (currentScreen != "detail" || openItem != item) return@launch
+                if (tryNextDetailSource(item)) return@launch
                 detailState = "error"
                 detailError = describe(e)
                 showDetail(item, null)
@@ -4846,14 +4866,20 @@ class MainActivity : Activity() {
                 else -> "▶   从第 1 集播放"
             }
             val playBtn = button(label, primary = true) {
-                playFromList(episodes, resumeIndex.coerceAtLeast(0), title, coverUrl)
+                playFromList(
+                    episodes, resumeIndex.coerceAtLeast(0), title, coverUrl,
+                    vodId = item.vodId, sourceUrl = item.sourceUrl, sourceName = item.sourceName,
+                )
             }
             primaryAction = playBtn
             actionRow.addView(playBtn)
             // 有进度时给一个「从头开始」的出口，否则用户只能续播，没法重看
             if (resumeIndex >= 0) {
                 actionRow.addView(button("从头播放") {
-                    playFromList(episodes, 0, title, coverUrl, fromStart = true)
+                    playFromList(
+                        episodes, 0, title, coverUrl, fromStart = true,
+                        vodId = item.vodId, sourceUrl = item.sourceUrl, sourceName = item.sourceName,
+                    )
                 })
             }
         }
@@ -4962,7 +4988,10 @@ class MainActivity : Activity() {
             }
         }
         epGrid.setOnItemClickListener { _, _, position, _ ->
-            playFromList(episodes, position, title, coverUrl)
+            playFromList(
+                episodes, position, title, coverUrl,
+                vodId = item.vodId, sourceUrl = item.sourceUrl, sourceName = item.sourceName,
+            )
         }
         col.addView(epGrid, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -5049,6 +5078,9 @@ class MainActivity : Activity() {
         fromStart: Boolean = false,
         isLive: Boolean = false,
         itemTitles: List<String> = emptyList(),
+        vodId: String = "",
+        sourceUrl: String = "",
+        sourceName: String = "",
     ) {
         if (urls.isEmpty()) return
         // 直播统一走服务端代理：地方台直连经常被地区限制或断流，网页版就是靠代理播的
@@ -5056,6 +5088,12 @@ class MainActivity : Activity() {
         startActivity(Intent(this, PlayerActivity::class.java).apply {
             putStringArrayListExtra(PlayerActivity.EXTRA_URLS, ArrayList(finalUrls))
             if (isLive) putExtra(PlayerActivity.EXTRA_COOKIE, api.sessionCookie)
+            // 当前来源标识：播放失败时播放器据此自动换到其它片源，跳过这个已经失效的源
+            if (!isLive) {
+                putExtra(PlayerActivity.EXTRA_VOD_ID, vodId)
+                putExtra(PlayerActivity.EXTRA_SOURCE_URL, sourceUrl)
+                putExtra(PlayerActivity.EXTRA_SOURCE_NAME, sourceName)
+            }
             // 每一集/每个频道各自的标题：切台后片名要跟着变，不能一直显示进来时的那个
             if (itemTitles.isNotEmpty()) {
                 putStringArrayListExtra(PlayerActivity.EXTRA_ITEM_TITLES, ArrayList(itemTitles))
