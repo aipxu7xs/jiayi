@@ -21,8 +21,8 @@ android {
         // 23 = Android 6.0：Media3 的下限之上，老盒子都能装
         minSdk = 23
         targetSdk = 37
-        versionCode = 138
-        versionName = "1.4.33-mod"
+        versionCode = 139
+        versionName = "1.4.34-mod"
     }
 
     // release 签名从 local.properties 读（keystore 与密码都不入库）；
@@ -76,10 +76,12 @@ android {
     defaultConfig {
         buildConfigField("String", "DEFAULT_URL", "\"${localProps.getProperty("dpadtv.defaultUrl") ?: ""}\"")
         buildConfigField("String", "DEFAULT_PASSWORD", "\"${localProps.getProperty("dpadtv.defaultPassword") ?: ""}\"")
-        // 清单地址随包内置：自用版本第一次打开不用手输任何东西
+        // 清单地址随包内置：自用版本第一次打开不用手输任何东西（逗号分隔，靠前的优先，缺项回退）
         buildConfigField("String", "MANIFEST_URL", "\"${localProps.getProperty("dpadtv.manifestUrl") ?: ""}\"")
         // 默认订阅（逗号分隔），本地一条订阅都没有时自动落库
         buildConfigField("String", "DEFAULT_SUBS", "\"${localProps.getProperty("dpadtv.defaultSubscriptions") ?: ""}\"")
+        // 第一选择的订阅（逗号分隔）：它的片源有结果就直接用，没结果再查其它源
+        buildConfigField("String", "PRIORITY_SUBS", "\"${localProps.getProperty("dpadtv.prioritySubscriptions") ?: ""}\"")
     }
 
     lint {

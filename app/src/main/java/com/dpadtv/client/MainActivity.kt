@@ -332,17 +332,26 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
         // 服务器、订阅、清单地址都随包内置（local.properties → BuildConfig）：第一次打开不用手输任何东西。
-        // 只在本地为空时补，已经填过/改过的值一律不覆盖。
+        // 内置订阅按顺序补齐（靠前的是第一选择），已经有的订阅和用户改过的启停状态一律不动。
         if (prefs.serverUrl.isEmpty() && BuildConfig.DEFAULT_URL.isNotBlank()) {
             prefs.serverUrl = BuildConfig.DEFAULT_URL
         }
-        if (prefs.subscriptions().isEmpty() && BuildConfig.DEFAULT_SUBS.isNotBlank()) {
-            prefs.addSubscriptions(
-                BuildConfig.DEFAULT_SUBS.split(',')
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .map { Subscription(url = it) },
-            )
+        if (BuildConfig.DEFAULT_SUBS.isNotBlank()) {
+            val builtin = BuildConfig.DEFAULT_SUBS.split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val existing = prefs.subscriptions().map { it.url }.toHashSet()
+            val missing = builtin.filter { it !in existing }
+            if (missing.isNotEmpty()) {
+                prefs.addSubscriptions(missing.map { Subscription(url = it) })
+            }
+            // 第一选择的订阅排到订阅列表最前面，片源管理里也一眼能看到
+            val priority = prioritySubUrls()
+            if (priority.isNotEmpty()) {
+                val list = prefs.subscriptions()
+                val ordered = list.sortedBy { if (it.url in priority) 0 else 1 }
+                if (ordered != list) prefs.saveSubscriptions(ordered)
+            }
         }
         UiSound.init(this)
         UiSound.enabled = prefs.soundEffects
@@ -352,7 +361,7 @@ class MainActivity : Activity() {
         // 启动后台清理两天内没再看过的视频缓存（30 分钟内只扫一次）
         PlaybackCache.purgeExpiredAsync(this)
         // 先用上次存下来的清单（last-good）把置顶/公告/家长默认值落地，保证首页第一眼就是对的
-        prefs.cachedManifest()?.let { applyManifestLocal(it) }
+        cachedManifestMerged()?.let { applyManifestLocal(it) }
         // 每次启动都后台静默更新订阅源：片源换了地址不用手动点「刷新」
         autoRefreshSubscriptions()
         // 再后台拉一次清单（带 ETag），有变化才重新落地
@@ -2943,13 +2952,17 @@ class MainActivity : Activity() {
                 }
                 subs.forEach { sub ->
                     val result = runCatching {
-                        // 服务端代理被 CDN 拦成 HTML 页面时会「成功但解析出 0 条」，这种情况退回 App 直连再试一次
-                        var pair = if (prefs.serverUrl.isNotEmpty()) api.importSubscription(sub.url)
-                                   else api.fetchSubscriptionDirect(sub.url)
+                        // 内网地址（NAS）服务端代理拉不到，直接 App 直连；公网地址被拦成 HTML 时退回直连再试一次
+                        val pair = fetchSubscriptionPair(sub.url)
+                        // 一条都没解析出来不算成功：订阅状态要如实记成失败，下次启动还会再试
                         if (pair.first.isEmpty()) {
-                            pair = runCatching { api.fetchSubscriptionDirect(sub.url) }.getOrDefault(pair)
+                            throw IllegalStateException("订阅地址没有解析出片源")
                         }
-                        mergeSubscriptionSources(pair.first)
+                        val count = mergeSubscriptionSources(pair.first)
+                        if (pair.first.isNotEmpty() && sub.url in prioritySubUrls()) {
+                            prefs.prioritySourceUrls = pair.first.joinToString(",") { it.url }
+                        }
+                        count
                     }
                     result.fold(
                         onSuccess = { count ->
@@ -2993,16 +3006,53 @@ class MainActivity : Activity() {
     /* --------------------------------------------------------- 加一清单（jiayi.json） */
 
     /**
-     * 清单地址候选，按顺序试：设置里填的 → 随包内置的 → 「服务器地址 + /jiayi.json」。
+     * 清单地址候选，按顺序试：随包内置的（逗号分隔，靠前的是第一选择）→ 设置里填的 → 「服务器地址 + /jiayi.json」。
      * 自用版本内置地址就能用，不用在 App 里手输。
      */
     private fun manifestUrls(): List<String> {
         val out = LinkedHashSet<String>()
-        prefs.manifestUrl.ifBlank { BuildConfig.MANIFEST_URL }
-            .takeIf { it.isNotBlank() }?.let { out.add(it) }
+        BuildConfig.MANIFEST_URL.split(',')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .forEach { out.add(it) }
+        prefs.manifestUrl.takeIf { it.isNotBlank() }?.let { out.add(it.trim()) }
         val server = prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL }
         if (server.isNotBlank()) out.add(server.trimEnd('/') + "/jiayi.json")
         return out.toList()
+    }
+
+    /** 随包内置的第一选择订阅地址（NAS），它有数据时优先用它的片源 */
+    private fun prioritySubUrls(): Set<String> =
+        BuildConfig.PRIORITY_SUBS.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+
+    /** 内网地址：LibreTV 服务端代理拉不到（防 SSRF），必须 App 直连 */
+    private fun isLanUrl(url: String): Boolean {
+        val host = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")
+        return host.startsWith("192.168.") || host.startsWith("10.") ||
+            host.startsWith("172.16.") || host.startsWith("172.17.") ||
+            host.startsWith("172.18.") || host.startsWith("172.19.") ||
+            host.startsWith("172.2") || host.startsWith("172.3") ||
+            host == "localhost" || host.startsWith("127.")
+    }
+
+    /**
+     * 拉一份订阅：内网地址直接 App 直连；公网地址先走服务端代理，被拦成 HTML / 403 时退回直连。
+     */
+    private fun fetchSubscriptionPair(url: String): Pair<List<SourceConfig>, List<LiveSource>> {
+        if (isLanUrl(url) || prefs.serverUrl.isEmpty()) {
+            var pair = runCatching { api.fetchSubscriptionDirect(url, 2_500, 5_000) }
+                .getOrElse { emptyList<SourceConfig>() to emptyList<LiveSource>() }
+            if (pair.first.isEmpty() && prefs.serverUrl.isNotEmpty()) {
+                pair = runCatching { api.importSubscription(url) }.getOrDefault(pair)
+            }
+            return pair
+        }
+        var pair = runCatching { api.importSubscription(url) }
+            .getOrElse { emptyList<SourceConfig>() to emptyList<LiveSource>() }
+        if (pair.first.isEmpty()) {
+            pair = runCatching { api.fetchSubscriptionDirect(url) }.getOrDefault(pair)
+        }
+        return pair
     }
 
     /** 启动图：清单给了 branding.splash 且已下载成功就用它，否则用内置插画 */
@@ -3051,10 +3101,14 @@ class MainActivity : Activity() {
                 prefs.addSubscriptions(listOf(Subscription(url = subUrl, name = "清单片源")))
             }
             runCatching {
-                var pair = if (prefs.serverUrl.isNotEmpty()) api.importSubscription(subUrl)
-                           else api.fetchSubscriptionDirect(subUrl)
-                if (pair.first.isEmpty()) pair = api.fetchSubscriptionDirect(subUrl)
-                mergeSubscriptionSources(pair.first)
+                val pair = fetchSubscriptionPair(subUrl)
+                if (pair.first.isNotEmpty()) {
+                    mergeSubscriptionSources(pair.first)
+                    // 第一选择的订阅（NAS）里的片源记下来：搜索时先查它们
+                    if (subUrl in prioritySubUrls()) {
+                        prefs.prioritySourceUrls = pair.first.joinToString(",") { it.url }
+                    }
+                }
             }
         }
         val splash = m.branding?.splash.orEmpty()
@@ -3090,25 +3144,36 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 启动时后台拉一次清单：按候选地址依次试，第一个能解析出来的就用它。
-     * 304 直接收工；全部失败（断网/404/解析失败）保留 last-good，不动本地数据。
-     * 清单的 app 段是更新的唯一来源，所以哪怕 304 也要把缓存里的更新信息过一遍。
+     * 启动时后台拉一次清单：所有候选地址都拉，按顺序合并——靠前的（第一选择）有数据的字段优先，
+     * 缺的字段逐项回退到后面的地址（NAS 清单只写片源时，置顶/更新/家长控制仍走线上清单）。
+     * 某个地址 304 / 断网 / 解析失败就用它上次存下来的原文，全部失败则保留 last-good 不动本地数据。
      */
     private fun refreshManifest() {
         val urls = manifestUrls()
         scope.launch {
             if (urls.isNotEmpty()) {
                 val parsed = withContext(Dispatchers.IO) {
-                    var found: Manifest? = null
+                    val list = ArrayList<Manifest>()
                     for (url in urls) {
-                        val result = ManifestLoader.fetch(url, prefs.manifestEtag) ?: continue
-                        if (result.notModified) break
-                        val m = ManifestParser.parse(result.body) ?: continue
-                        prefs.saveManifest(result.body, result.etag)
-                        found = m
-                        break
+                        val lan = isLanUrl(url)
+                        val result = ManifestLoader.fetch(
+                            url,
+                            prefs.manifestEtagOf(url),
+                            if (lan) 2_500 else 8_000,
+                            if (lan) 5_000 else 15_000,
+                        )
+                        val body = when {
+                            result == null -> prefs.manifestBodyOf(url)
+                            result.notModified -> prefs.manifestBodyOf(url)
+                            else -> {
+                                prefs.saveManifestFor(url, result.body, result.etag)
+                                result.body
+                            }
+                        }
+                        if (body.isBlank()) continue
+                        ManifestParser.parse(body)?.let { list.add(it) }
                     }
-                    found
+                    ManifestParser.mergeAll(list)
                 }
                 if (parsed != null) {
                     val pinnedBefore = manifest?.home?.pinned
@@ -3122,6 +3187,14 @@ class MainActivity : Activity() {
             }
             manifest?.app?.let { applyManifestApp(it) }
         }
+    }
+
+    /** 冷启动同步用的合并清单：各地址上次存下来的原文按优先级合并，没有就用旧的单份缓存 */
+    private fun cachedManifestMerged(): Manifest? {
+        val list = manifestUrls().mapNotNull { url ->
+            prefs.manifestBodyOf(url).takeIf { it.isNotBlank() }?.let { ManifestParser.parse(it) }
+        }
+        return ManifestParser.mergeAll(list) ?: prefs.cachedManifest()
     }
 
     /* --------------------------------------------------------- NAS 同步（改造新增） */
@@ -4336,10 +4409,16 @@ class MainActivity : Activity() {
             }
         }
         val localMode = prefs.serverUrl.isEmpty()
+        val priorityUrls = prefs.prioritySourceUrlSet()
         runApi("正在搜索「$kw」（${sources.size} 个源，可能需要几秒）…", {
+            // 第一选择的源（NAS）先单独查：有结果就直接用，没有再走原来的路径
+            if (priorityUrls.isNotEmpty()) {
+                val first = api.localSearch(kw, sources, priorityUrls)
+                if (first.items.isNotEmpty()) return@runApi first
+            }
             if (localMode) {
                 // 无服务器：直连采集站搜索，不需要 LibreTV 服务端
-                api.localSearch(kw, sources)
+                api.localSearch(kw, sources, priorityUrls)
             } else {
                 val first = api.search(kw, sources)
                 // 兜底：豆瓣条目常带「（2023）」「：副标题」这类噪声，采集站匹配不到时再试一次干净片名

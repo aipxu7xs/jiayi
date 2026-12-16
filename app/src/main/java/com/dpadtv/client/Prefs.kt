@@ -369,6 +369,24 @@ class Prefs(ctx: Context) {
         get() = sp.getString("manifest_etag", "") ?: ""
         set(v) = sp.edit().putString("manifest_etag", v).apply()
 
+    /** 多地址清单：每个地址各存一份原文 + ETag（第一选择和兜底地址互不覆盖） */
+    fun manifestBodyOf(url: String): String = sp.getString("mf_body:" + url, "") ?: ""
+    fun manifestEtagOf(url: String): String = sp.getString("mf_etag:" + url, "") ?: ""
+    fun saveManifestFor(url: String, text: String, etag: String) {
+        sp.edit()
+            .putString("mf_body:" + url, text)
+            .putString("mf_etag:" + url, etag)
+            .apply()
+    }
+
+    /** 优先片源（第一选择）的地址：搜索时先查它们，有结果就不再查其它源 */
+    var prioritySourceUrls: String
+        get() = sp.getString("priority_source_urls", "") ?: ""
+        set(v) = sp.edit().putString("priority_source_urls", v).apply()
+
+    fun prioritySourceUrlSet(): Set<String> =
+        prioritySourceUrls.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
     /** 已经下载到本地的启动图地址（换了地址才重新下） */
     var manifestSplashUrl: String
         get() = sp.getString("manifest_splash_url", "") ?: ""

@@ -675,8 +675,10 @@ class PlayerActivity : Activity() {
             var errMsg = ""
             try {
                 val api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
-                // 优先 App 直连采集站（快、命中即停）；服务端聚合搜索慢且可能不可用，放兜底
-                var items = runCatching { api.localSearch(title, sources).items }
+                // 优先 App 直连采集站（快、命中即停）；服务端聚合搜索慢且可能不可用，放兜底。
+                // 第一选择的源（NAS）排在最前，有结果就不再查其它源
+                val priorityUrls = prefs.prioritySourceUrlSet()
+                var items = runCatching { api.localSearch(title, sources, priorityUrls).items }
                     .getOrDefault(emptyList())
                 if (items.isEmpty()) {
                     items = runCatching { api.search(title, sources).items }

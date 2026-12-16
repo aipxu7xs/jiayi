@@ -456,10 +456,23 @@ class Api(baseUrl: String) {
      * 无服务器时的本地搜索：逐片源直连 Apple CMS 的 search 接口。
      * 返回 SearchItem 列表，供结果页复用。sourceUrl 记下片源 api 地址，供详情用。
      */
-    fun localSearch(keyword: String, sources: List<SourceConfig>): SearchResult {
-        // 儿童电视要求「点一下马上播」：并发打前 4 个源、3 秒超时、谁先出结果用谁，
-        // 串行遍历 41 个源会让用户盯着转圈几分钟。
-        val candidates = sources.filter { it.enabled }.take(4)
+    fun localSearch(
+        keyword: String,
+        sources: List<SourceConfig>,
+        priorityUrls: Set<String> = emptySet(),
+    ): SearchResult {
+        val enabled = sources.filter { it.enabled }
+        // 第一选择的源（比如 NAS 上的爱奇艺）先单独查：有结果就直接用，没有再查其余源
+        val primary = enabled.filter { it.url in priorityUrls }
+        if (primary.isNotEmpty()) {
+            val r = searchGroup(keyword, primary)
+            if (r.items.isNotEmpty()) return r
+        }
+        return searchGroup(keyword, enabled.filterNot { it.url in priorityUrls }.take(4))
+    }
+
+    /** 并发查一组源，谁先出结果用谁 */
+    private fun searchGroup(keyword: String, candidates: List<SourceConfig>): SearchResult {
         if (candidates.isEmpty()) return SearchResult(emptyList(), 0)
         val pool = java.util.concurrent.Executors.newFixedThreadPool(candidates.size)
         return try {
@@ -616,8 +629,12 @@ class Api(baseUrl: String) {
      * 这样「服务器可选」之后，添加订阅源仍然完全可用（不依赖 LibreTV 的 /api/source-list）。
      * 解析失败会抛异常，交给调用方提示。
      */
-    fun fetchSubscriptionDirect(url: String): Pair<List<SourceConfig>, List<LiveSource>> {
-        val text = fetchText(url)
+    fun fetchSubscriptionDirect(
+        url: String,
+        connectTimeoutMs: Int = 8000,
+        readTimeoutMs: Int = 15000,
+    ): Pair<List<SourceConfig>, List<LiveSource>> {
+        val text = fetchText(url, connectTimeoutMs, readTimeoutMs)
         if (text.isBlank()) throw IllegalStateException("订阅地址返回空内容")
         return parseSourceList(text) to parseLiveSources(text)
     }
@@ -627,11 +644,11 @@ class Api(baseUrl: String) {
      * 可以用内网地址（例如把 sources.json 放在 NAS 的共享目录/静态服务上）。
      * 用它来导入自己维护的源列表，就不必把源写死进 docker 环境变量。
      */
-    fun fetchText(url: String): String {
+    fun fetchText(url: String, connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 15000): String {
         val conn = URL(url).openConnection() as HttpURLConnection
         return try {
-            conn.connectTimeout = 8000
-            conn.readTimeout = 15000
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
             conn.instanceFollowRedirects = true
             if (conn.responseCode !in 200..299) throw HttpError(conn.responseCode, "")
             conn.inputStream.bufferedReader().use { it.readText() }

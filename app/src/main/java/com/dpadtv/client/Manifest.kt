@@ -105,6 +105,64 @@ object ManifestParser {
         )
     }
 
+    /**
+     * 多地址合并：靠前的（第一选择）有数据的字段优先，缺的字段逐项回退到后面的。
+     * 比如 NAS 清单只写了 sources，其余置顶/更新/家长控制仍然沿用线上清单。
+     */
+    fun merge(primary: Manifest, fallback: Manifest): Manifest = Manifest(
+        schema = maxOf(primary.schema, fallback.schema),
+        updatedAt = primary.updatedAt.ifBlank { fallback.updatedAt },
+        app = primary.app ?: fallback.app,
+        sources = primary.sources.ifEmpty { fallback.sources },
+        sourcesUrl = primary.sourcesUrl.ifBlank { fallback.sourcesUrl },
+        home = mergeHome(primary.home, fallback.home),
+        branding = mergeBranding(primary.branding, fallback.branding),
+        parental = mergeParental(primary.parental, fallback.parental),
+        notice = primary.notice.ifBlank { fallback.notice },
+    )
+
+    /** 按地址顺序依次合并；空表返回 null */
+    fun mergeAll(list: List<Manifest>): Manifest? = list.reduceOrNull { acc, m -> merge(acc, m) }
+
+    private fun mergeHome(a: ManifestHome?, b: ManifestHome?): ManifestHome? {
+        if (a == null) return b
+        if (b == null) return a
+        return ManifestHome(
+            recommend = a.recommend ?: b.recommend,
+            pinned = a.pinned.ifEmpty { b.pinned },
+        )
+    }
+
+    private fun mergeBranding(a: ManifestBranding?, b: ManifestBranding?): ManifestBranding? {
+        if (a == null) return b
+        if (b == null) return a
+        return ManifestBranding(
+            splash = a.splash.ifBlank { b.splash },
+            avatar = a.avatar.ifBlank { b.avatar },
+        )
+    }
+
+    private fun mergeParental(a: ManifestParental?, b: ManifestParental?): ManifestParental? {
+        if (a == null) return b
+        if (b == null) return a
+        return ManifestParental(
+            dailyLimitMinutes = a.dailyLimitMinutes ?: b.dailyLimitMinutes,
+            cacheLimitMb = a.cacheLimitMb ?: b.cacheLimitMb,
+            quiz = mergeQuiz(a.quiz, b.quiz),
+        )
+    }
+
+    private fun mergeQuiz(a: ManifestQuiz?, b: ManifestQuiz?): ManifestQuiz? {
+        if (a == null) return b
+        if (b == null) return a
+        return ManifestQuiz(
+            enabled = a.enabled ?: b.enabled,
+            firstMs = a.firstMs ?: b.firstMs,
+            everyMs = a.everyMs ?: b.everyMs,
+            autoMs = a.autoMs ?: b.autoMs,
+        )
+    }
+
     private fun parseApp(o: JSONObject?): ManifestApp? {
         if (o == null) return null
         val url = o.optString("url", "")
@@ -202,11 +260,11 @@ object ManifestLoader {
 
     data class Result(val notModified: Boolean, val body: String, val etag: String)
 
-    /** 失败返回 null，调用方保留 last-good 缓存 */
-    fun fetch(url: String, etag: String): Result? {
+    /** 失败返回 null，调用方保留 last-good 缓存。局域网地址用短超时，不在家时不用白等 */
+    fun fetch(url: String, etag: String, connectTimeoutMs: Int = 8_000, readTimeoutMs: Int = 15_000): Result? {
         val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 15_000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             requestMethod = "GET"
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "jiayi-tv")
