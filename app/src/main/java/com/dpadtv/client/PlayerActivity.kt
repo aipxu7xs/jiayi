@@ -85,8 +85,10 @@ class PlayerActivity : Activity() {
         private const val QUIZ_FIRST_MS = 120_000L
         private const val QUIZ_EVERY_MS = 600_000L
 
-        /** 数字在屏幕上停留的时间 */
-        private const val QUIZ_HOLD_MS = 5_000L
+        /** 互动卡片出现后自动继续的倒计时：家长不按键也不会卡住看动画 */
+        private const val QUIZ_AUTO_MS = 7_000L
+        /** 家长按键作答后，鼓励提示停留多久再继续播放 */
+        private const val QUIZ_FEEDBACK_MS = 1_400L
     }
 
     private var player: ExoPlayer? = null
@@ -106,6 +108,8 @@ class PlayerActivity : Activity() {
     private lateinit var speedActionBtn: TextView
     private lateinit var decodeActionBtn: TextView
     private lateinit var aspectActionBtn: TextView
+    /** 操作栏里的大号播放/暂停按钮；随播放状态换文字 */
+    private var playPauseActionBtn: TextView? = null
     private lateinit var actionScroll: HorizontalScrollView
     private lateinit var seekHint: TextView
     private lateinit var pickerOverlay: FrameLayout
@@ -134,16 +138,16 @@ class PlayerActivity : Activity() {
     private var quizTargetMs = QUIZ_FIRST_MS
     private var quizNumber = 0
     private var quizCountdownStart = 0L
-    /** 结束阶段（你答对了吗）独立计时，同样停留 5 秒再切回动画 */
-    private var quizOutroPhase = false
-    private var quizOutroAudioDone = false
+    /** 家长已经按键作答：不再走自动倒计时 */
+    private var quizAnswered = false
 
     private var quizOverlay: FrameLayout? = null
     private var quizBubble: TextView? = null
     private var quizNumberText: TextView? = null
     private var quizDots: LinearLayout? = null
     private var quizCountBar: ProgressBar? = null
-    private var quizHint: TextView? = null
+    private var quizTimerText: TextView? = null
+    private var quizOptions: LinearLayout? = null
     private var quizFlipCard: FrameLayout? = null
     private var quizAudio: MediaPlayer? = null
 
@@ -727,6 +731,9 @@ class PlayerActivity : Activity() {
 
     private fun populateActionBar() {
         if (::actionBar.isInitialized) actionBar.removeAllViews()
+        playPauseActionBtn = null
+        // 大图标优先：上一集 / 大号播放暂停 / 下一集 / 选集 / 倍速 / 小问答 / 返回，
+        // 家长用的解码、画幅、重播、刷新排在后面。
         if (urls.size > 1) {
             if (isLive) {
                 actionBar.addView(actionButton("上一频道") {
@@ -738,23 +745,45 @@ class PlayerActivity : Activity() {
                     showActions()
                 })
             } else {
-                actionBar.addView(actionButton("选集") { showEpisodePicker() })
-                actionBar.addView(actionButton("上集") {
+                actionBar.addView(actionButton("上一集") {
                     val target = currentIndex - 1
                     if (target in urls.indices) switchEpisode(target) else toast("已是第一集")
-                    showActions()
-                })
-                actionBar.addView(actionButton("下集") {
-                    val target = currentIndex + 1
-                    if (target in urls.indices) switchEpisode(target) else toast("已是最后一集")
                     showActions()
                 })
             }
         }
         if (!isLive) {
+            playPauseActionBtn = actionButton("播放", big = true) {
+                val p = player
+                if (p != null) {
+                    if (p.isPlaying) p.pause() else p.play()
+                }
+                updatePlayPauseIcon()
+                showActions()
+            }
+            actionBar.addView(playPauseActionBtn)
+        }
+        if (urls.size > 1 && !isLive) {
+            actionBar.addView(actionButton("下一集") {
+                val target = currentIndex + 1
+                if (target in urls.indices) switchEpisode(target) else toast("已是最后一集")
+                showActions()
+            })
+            actionBar.addView(actionButton("选集") { showEpisodePicker() })
+        }
+        if (!isLive) {
             speedActionBtn = actionButton("倍速 X1.00") { showSpeedMenu() }
             actionBar.addView(speedActionBtn)
+            actionBar.addView(actionButton("小问答") {
+                if (!prefs.quizEnabled) {
+                    toast("互动问答已在设置里关闭")
+                } else {
+                    // 家长手动出题：同样走 7 秒自动继续，不按也不会卡住
+                    showQuiz()
+                }
+            })
         }
+        actionBar.addView(actionButton("返回") { finish() })
         decodeActionBtn = actionButton(decodeLabel()) { showDecodeMenu() }
         actionBar.addView(decodeActionBtn)
         aspectActionBtn = actionButton(aspectLabel()) { showAspectMenu() }
@@ -772,6 +801,7 @@ class PlayerActivity : Activity() {
             toast("已重新加载")
             showActions()
         })
+        updatePlayPauseIcon()
     }
 
     private fun setupPlayerAndPlay() {
@@ -1814,6 +1844,7 @@ class PlayerActivity : Activity() {
         if (!::playPauseIcon.isInitialized) return
         val playing = player?.isPlaying == true
         playPauseIcon.setImageBitmap(drawPauseIcon(paused = playing))
+        playPauseActionBtn?.text = if (playing) "暂停" else "播放"
     }
 
     private fun formatSpeed(bitsPerSecond: Long): String {
@@ -1884,30 +1915,32 @@ class PlayerActivity : Activity() {
         updateChrome()
     }
 
-    private fun actionButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = label
-        setTextColor(Ui.TEXT)
-        setTextSize(14f)
-        setPadding(dp(20), dp(11), dp(20), dp(11))
-        // 常态深色胶囊，聚焦 = 亮黄填充 + 深色文字。
-        // 视频画面上背景是黑的，反色比细描边更容易在 3 米外看清焦点。
-        val normal = Ui.bg(this@PlayerActivity, Ui.SURFACE_HI, Ui.R_BTN)
-        val focused = Ui.bg(this@PlayerActivity, Ui.ACCENT, Ui.R_BTN, 0, 2, Ui.BRIGHT)
-        background = normal
-        isFocusable = true
-        isFocusableInTouchMode = true
-        setOnFocusChangeListener { v, has ->
-            v.background = if (has) focused else normal
-            (v as TextView).setTextColor(if (has) Ui.ON_ACCENT else Ui.TEXT)
+    private fun actionButton(label: String, big: Boolean = false, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            setTextColor(Ui.TEXT)
+            setTextSize(if (big) 19f else 16f)
+            if (big) paint.isFakeBoldText = true
+            setPadding(dp(if (big) 34 else 24), dp(if (big) 15 else 13), dp(if (big) 34 else 24), dp(if (big) 15 else 13))
+            // 常态磨砂深色胶囊，聚焦 = 亮黄填充 + 深色文字 + 3dp 暖白描边。
+            // 视频画面上背景是黑的，反色比细描边更容易在 3 米外看清焦点。
+            val normal = Ui.bg(this@PlayerActivity, Ui.GLASS, Ui.R_BTN)
+            val focused = Ui.bg(this@PlayerActivity, Ui.ACCENT, Ui.R_BTN, 0, 3, Ui.BRIGHT)
+            background = normal
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnFocusChangeListener { v, has ->
+                v.background = if (has) focused else normal
+                (v as TextView).setTextColor(if (has) Ui.ON_ACCENT else Ui.TEXT)
+            }
+            setOnClickListener { onClick() }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            lp.rightMargin = dp(12)
+            layoutParams = lp
         }
-        setOnClickListener { onClick() }
-        val lp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        )
-        lp.rightMargin = dp(10)
-        layoutParams = lp
-    }
 
     /** 倍速显示成 X1.00 这种形式（大写 X + 两位小数） */
     private fun speedLabel(v: Float): String =
@@ -2282,18 +2315,13 @@ class PlayerActivity : Activity() {
 
     private val quizCountdownTick = object : Runnable {
         override fun run() {
-            if (!quizShowing) return
-            val left = QUIZ_HOLD_MS - (android.os.SystemClock.elapsedRealtime() - quizCountdownStart)
-            quizCountBar?.progress = (left.coerceAtLeast(0L) * 100 / QUIZ_HOLD_MS).toInt()
+            if (!quizShowing || quizAnswered) return
+            val left = QUIZ_AUTO_MS - (android.os.SystemClock.elapsedRealtime() - quizCountdownStart)
+            quizCountBar?.progress = (left.coerceAtLeast(0L) * 100 / QUIZ_AUTO_MS).toInt()
+            quizTimerText?.text = "${((left.coerceAtLeast(0L) + 999) / 1000)} 秒后自动继续"
             if (left <= 0L) {
-                if (!quizOutroPhase) {
-                    finishQuizStage()
-                } else if (quizOutroAudioDone) {
-                    dismissQuiz(true)
-                } else {
-                    // 结束语还没播完：等音频播完的回调再收尾
-                    handler.postDelayed(this, 100)
-                }
+                // 没人按键：直接收掉卡片，无缝接着播
+                dismissQuiz(true)
             } else {
                 handler.postDelayed(this, 100)
             }
@@ -2308,11 +2336,12 @@ class PlayerActivity : Activity() {
         }
     }
 
-    /** 暂停播放，弹出「加一，加一，这是几？」 */
+    /** 暂停播放，弹出「加一，加一，这是几？」；卡片出现即开始 7 秒自动继续倒计时 */
     private fun showQuiz() {
         val p = player ?: return
         if (quizShowing || isLive || !prefs.quizEnabled) return
         quizShowing = true
+        quizAnswered = false
         quizWasPlaying = p.isPlaying
         p.pause()
         currentFocus?.clearFocus()
@@ -2324,8 +2353,6 @@ class PlayerActivity : Activity() {
         quizNumber = (1..9).random()
         ensureQuizOverlay()
 
-        quizOutroPhase = false
-        quizOutroAudioDone = false
         quizBubble?.text = "加一，加一，这是几？"
         quizNumberText?.apply {
             text = "?"
@@ -2338,16 +2365,23 @@ class PlayerActivity : Activity() {
         }
         quizFlipCard?.rotationY = 0f
         quizDots?.removeAllViews()
-        quizCountBar?.progress = 0
+        populateQuizOptions()
+        quizCountBar?.progress = 100
         quizCountBar?.visibility = View.VISIBLE
-        quizHint?.visibility = View.VISIBLE
+        quizTimerText?.visibility = View.VISIBLE
+        quizTimerText?.text = "7 秒后自动继续"
 
         val ov = quizOverlay ?: return
         ov.visibility = View.VISIBLE
         ov.alpha = 0f
         ov.animate().alpha(1f).setDuration(200).start()
+        // 倒计时从卡片出现那一刻就开始：家长不按键也不会卡住孩子看动画
+        quizCountdownStart = android.os.SystemClock.elapsedRealtime()
         handler.removeCallbacks(quizCountdownTick)
+        handler.post(quizCountdownTick)
         playQuizAudio(R.raw.interact_intro) { revealQuizNumber() }
+        // 焦点落到第一个选项上：遥控器按 OK 就能作答
+        quizOptions?.post { quizOptions?.getChildAt(0)?.requestFocus() }
     }
 
     /** 童声播完「这是几」之后，才把数字翻出来，孩子有时间先听问题 */
@@ -2375,42 +2409,55 @@ class PlayerActivity : Activity() {
                 UiSound.ok()
             }
             .start()
-        // 等牌翻正了再开始数 5 秒，孩子看得到完整的数字
-        handler.postDelayed({
-            if (!quizShowing) return@postDelayed
-            quizCountdownStart = android.os.SystemClock.elapsedRealtime()
-            handler.removeCallbacks(quizCountdownTick)
-            handler.post(quizCountdownTick)
-        }, 500L)
     }
 
-    /** 数字展示满 5 秒：换成「你答对了吗？我们继续观看！」，这一阶段也完整停留 5 秒再切回动画 */
-    private fun finishQuizStage() {
-        if (!quizShowing || quizOutroPhase) return
-        quizOutroPhase = true
-        quizOutroAudioDone = false
+    /** 家长按键作答：立刻给鼓励，1.4 秒后自动继续播放 */
+    private fun answerQuiz(correct: Boolean) {
+        if (!quizShowing || quizAnswered) return
+        quizAnswered = true
         handler.removeCallbacks(quizCountdownTick)
-        quizBubble?.text = "你答对了吗？我们继续观看！"
-        quizNumberText?.animate()?.alpha(0.22f)?.setDuration(300)?.start()
-        // 结束语同样给 5 秒倒计时条，不再播完音就立刻切走
-        quizCountdownStart = android.os.SystemClock.elapsedRealtime()
-        quizCountBar?.progress = 100
-        quizCountBar?.visibility = View.VISIBLE
-        quizHint?.visibility = View.GONE
-        handler.post(quizCountdownTick)
-        playQuizAudio(R.raw.interact_outro) {
-            quizOutroAudioDone = true
-            // 音频若超过 5 秒，播完立刻收尾；否则由倒计时走到 0 再收尾
-            val elapsed = android.os.SystemClock.elapsedRealtime() - quizCountdownStart
-            if (elapsed >= QUIZ_HOLD_MS && quizShowing) dismissQuiz(true)
+        quizCountBar?.visibility = View.GONE
+        quizTimerText?.visibility = View.GONE
+        quizBubble?.text = if (correct) "答对啦，真棒！" else "差一点，我们继续看动画！"
+        UiSound.ok()
+        handler.postDelayed({ dismissQuiz(true) }, QUIZ_FEEDBACK_MS)
+    }
+
+    /** 三个选项：正确答案 + 两个干扰项，顺序打乱 */
+    private fun populateQuizOptions() {
+        val row = quizOptions ?: return
+        row.removeAllViews()
+        val wrong = (1..9).filter { it != quizNumber }.shuffled().take(2)
+        val opts = (wrong + quizNumber).shuffled()
+        opts.forEach { n ->
+            val normal = Ui.bg(this, Ui.SURFACE_HI, Ui.R_BTN)
+            val focused = Ui.bg(this, Ui.ACCENT, Ui.R_BTN, 0, 3, Ui.BRIGHT)
+            val btn = TextView(this).apply {
+                text = n.toString()
+                setTextSize(26f)
+                gravity = Gravity.CENTER
+                paint.isFakeBoldText = true
+                setTextColor(Ui.TEXT)
+                background = normal
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setOnFocusChangeListener { v, has ->
+                    v.background = if (has) focused else normal
+                    (v as TextView).setTextColor(if (has) Ui.ON_ACCENT else Ui.TEXT)
+                }
+                setOnClickListener { answerQuiz(n == quizNumber) }
+            }
+            row.addView(btn, LinearLayout.LayoutParams(dp(104), dp(58)).apply {
+                leftMargin = dp(10)
+                rightMargin = dp(10)
+            })
         }
     }
 
     private fun dismissQuiz(resume: Boolean) {
         if (!quizShowing) return
         quizShowing = false
-        quizOutroPhase = false
-        quizOutroAudioDone = false
+        quizAnswered = false
         handler.removeCallbacks(quizCountdownTick)
         stopQuizAudio()
         val ov = quizOverlay
@@ -2523,11 +2570,6 @@ class PlayerActivity : Activity() {
             setTextColor(Ui.TEXT)
             paint.isFakeBoldText = true
         })
-        nameBox.addView(TextView(this).apply {
-            text = "陪你看动画 · 数一数"
-            setTextSize(12f)
-            setTextColor(Ui.TEXT_DIM)
-        })
         head.addView(nameBox)
         card.addView(head, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2576,17 +2618,27 @@ class PlayerActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ))
 
-        val hint = TextView(this).apply {
-            text = "大声说出答案吧！"
-            setTextSize(15f)
+        // 家长可按键作答的三个选项；不按也不会卡住，7 秒后自动继续
+        val options = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        card.addView(options, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val timer = TextView(this).apply {
+            text = "7 秒后自动继续"
+            setTextSize(14f)
             setTextColor(Ui.TEXT_DIM)
             gravity = Gravity.CENTER
         }
-        card.addView(hint)
+        card.addView(timer)
 
         val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
-            progress = 0
+            progress = 100
             progressTintList = android.content.res.ColorStateList.valueOf(Ui.SUN)
             progressBackgroundTintList =
                 android.content.res.ColorStateList.valueOf(0x33FFFFFF)
@@ -2594,7 +2646,7 @@ class PlayerActivity : Activity() {
         }
         card.addView(bar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(6),
-        ).apply { topMargin = dp(14) })
+        ).apply { topMargin = dp(10) })
 
         val ov = FrameLayout(this).apply {
             setBackgroundColor(0xDF0E0838.toInt())
@@ -2611,7 +2663,8 @@ class PlayerActivity : Activity() {
         quizNumberText = number
         quizDots = dots
         quizCountBar = bar
-        quizHint = hint
+        quizTimerText = timer
+        quizOptions = options
         quizFlipCard = flipCard
     }
 

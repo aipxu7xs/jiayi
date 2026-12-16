@@ -299,6 +299,8 @@ class MainActivity : Activity() {
         imageLoader = ImageLoader(api, coverDiskDir())
         // 启动后台清理两天内没再看过的视频缓存（30 分钟内只扫一次）
         PlaybackCache.purgeExpiredAsync(this)
+        // 每次启动都后台静默更新订阅源：片源换了地址不用手动点「刷新」
+        autoRefreshSubscriptions()
         maybeCheckUpdate()
 
         root = FrameLayout(this)
@@ -842,6 +844,81 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 首页海报墙卡片（儿童向）：2:3 大海报 + 骨架占位 + 15sp 暖白片名。
+     * 封面刮削完成前只显示骨架色，不显示占位图；封面本身全程静态，焦点动画只动卡片外框。
+     */
+    private fun buildKidsPoster(): PosterHolder {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(10))
+            setBackgroundColor(Color.TRANSPARENT)
+            clipChildren = false
+            clipToPadding = false
+        }
+        val frame = FrameLayout(this).apply {
+            background = Ui.skeletonBg(this@MainActivity, Ui.R_POSTER)
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height, dp(Ui.R_POSTER).toFloat(),
+                    )
+                }
+            }
+        }
+        val img = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        frame.addView(img, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val badge = TextView(this).apply { visibility = View.GONE }
+        cell.addView(frame, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, kidsPosterImageHeightPx()))
+        val title = TextView(this).apply {
+            setTextSize(15f)
+            setTextColor(Ui.TEXT)
+            paint.isFakeBoldText = true
+            maxLines = 1
+            isSingleLine = true
+            gravity = Gravity.CENTER_HORIZONTAL
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(8), 0, 0)
+        }
+        cell.addView(title, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val meta = TextView(this).apply { visibility = View.GONE }
+        cell.addView(meta)
+        val holder = PosterHolder(cell, img, badge, title, meta)
+        cell.tag = holder
+        return holder
+    }
+
+    /** 2:3 海报高度：首页固定 4 列，列宽 = 屏宽 - 左右留白 - 3 个列间距 */
+    private fun kidsPosterImageHeightPx(): Int {
+        val w = resources.displayMetrics.widthPixels
+        val colW = (w - dp(Ui.PAD_H) * 2 - dp(Ui.GAP_M) * 3) / 4
+        val imgW = (colW - dp(16)).coerceAtLeast(dp(120))
+        return (imgW * 1.5f).toInt()
+    }
+
+    private fun bindKidsPoster(holder: PosterHolder, cover: String, title: String) {
+        holder.title.text = title
+        holder.meta.visibility = View.GONE
+        holder.badge.visibility = View.GONE
+        // 复用时要校验 URL，否则快速滚动会把上一张图贴到新卡片上
+        holder.img.tag = cover
+        holder.img.setImageDrawable(null)
+        if (cover.isBlank()) return
+        if (cover.startsWith("pin:")) {
+            pinnedCoverRes[cover]?.let { holder.img.setImageResource(it) }
+            return
+        }
+        imageLoader.load(cover, dp(360), dp(540)) { bmp ->
+            if (holder.img.tag == cover && bmp != null) holder.img.setImageBitmap(bmp)
+        }
+    }
+
     /** 历史卡：海报 + 底部进度条 + 片名 + 「已看 42% · 还剩 29 分钟」 */
     private fun buildHistoryCard(): HistoryHolder {
         val cell = LinearLayout(this).apply {
@@ -971,15 +1048,15 @@ class MainActivity : Activity() {
     /** 首页整页滚动：GridView 不自己滚，按实际行高算出总高度塞进 ScrollView */
     private fun homeGridHeight(grid: android.widget.GridView, count: Int): Int {
         if (homePosterRowHeightPx <= 0) {
-            val probe = buildPoster().cell
+            val probe = buildKidsPoster().cell
             probe.measure(
-                View.MeasureSpec.makeMeasureSpec(dp(150), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(dp(240), View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
             )
             homePosterRowHeightPx = probe.measuredHeight.coerceAtLeast(dp(150))
         }
-        // GridView 在首次 onMeasure 前 getNumColumns() 返回 0，不能直接用，首页固定 6 列
-        val cols = grid.numColumns.takeIf { it > 1 } ?: 6
+        // GridView 在首次 onMeasure 前 getNumColumns() 返回 0，不能直接用，首页固定 4 列
+        val cols = grid.numColumns.takeIf { it > 1 } ?: 4
         val rows = ((count + cols - 1) / cols).coerceAtLeast(1)
         return grid.paddingTop + grid.paddingBottom +
             rows * homePosterRowHeightPx + (rows - 1) * grid.verticalSpacing
@@ -2740,6 +2817,73 @@ class MainActivity : Activity() {
     /** 把订阅解析结果合并进本地片源，返回片源数（直播功能已移除，订阅里附带的直播源直接忽略） */
     private fun mergeSubscriptionResult(sources: List<SourceConfig>, lives: List<LiveSource>): Int {
         prefs.addSources(sources)
+        return sources.size
+    }
+
+    /**
+     * 每次冷启动都跑一遍：把所有启用的订阅重新拉一次，合并进片源。
+     *
+     * 全程后台、零提示 —— 不弹 toast、不打断启动图和首页；网络失败只把错误记进订阅状态，
+     * 下次启动再试。本地一条订阅都没有时，用服务端预置的订阅链接兜底（顺带存成订阅，
+     * 以后每次启动都能自动更新）。
+     */
+    private fun autoRefreshSubscriptions() {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                var subs = prefs.subscriptions().filter { it.enabled }
+                if (subs.isEmpty() && prefs.serverUrl.isNotEmpty()) {
+                    val urls = runCatching { api.status().defaultSubscriptions }.getOrDefault(emptyList())
+                    if (urls.isNotEmpty()) {
+                        prefs.addSubscriptions(urls.map { Subscription(url = it) })
+                        subs = prefs.subscriptions().filter { it.enabled }
+                    }
+                }
+                subs.forEach { sub ->
+                    val result = runCatching {
+                        // 服务端代理被 CDN 拦成 HTML 页面时会「成功但解析出 0 条」，这种情况退回 App 直连再试一次
+                        var pair = if (prefs.serverUrl.isNotEmpty()) api.importSubscription(sub.url)
+                                   else api.fetchSubscriptionDirect(sub.url)
+                        if (pair.first.isEmpty()) {
+                            pair = runCatching { api.fetchSubscriptionDirect(sub.url) }.getOrDefault(pair)
+                        }
+                        mergeSubscriptionSources(pair.first)
+                    }
+                    result.fold(
+                        onSuccess = { count ->
+                            prefs.updateSubscription(sub.url) {
+                                it.copy(lastSyncAt = System.currentTimeMillis(), lastCount = count, lastError = "")
+                            }
+                        },
+                        onFailure = { e ->
+                            prefs.updateSubscription(sub.url) {
+                                it.copy(lastError = e.message ?: e.javaClass.simpleName)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 订阅里的片源并入本地：同地址的更新名称/详情（保留用户自己关掉的启停状态），新地址按订阅顺序追加。
+     * 不删本地已有的源 —— 手动加的源不能因为订阅变动而消失。
+     */
+    private fun mergeSubscriptionSources(sources: List<SourceConfig>): Int {
+        if (sources.isEmpty()) return 0
+        val current = prefs.sources()
+        val incoming = sources.associateBy { it.url }
+        val merged = current.map { old ->
+            val fresh = incoming[old.url] ?: return@map old
+            old.copy(
+                name = fresh.name.ifBlank { old.name },
+                detail = fresh.detail.ifBlank { old.detail },
+                isAdult = fresh.isAdult,
+            )
+        }.toMutableList()
+        val known = current.map { it.url }.toHashSet()
+        sources.forEach { s -> if (known.add(s.url)) merged.add(s) }
+        prefs.saveSources(merged)
         return sources.size
     }
 
@@ -4875,21 +5019,24 @@ class MainActivity : Activity() {
     private fun isHistoryFinished(h: HistoryEntry): Boolean =
         h.durationMs > 0 && h.positionMs >= h.durationMs - 60_000
 
-    /** 海报选中态：放大 1.06、天蓝描边、阴影，动画过渡 */
-    private fun highlightPosterCell(cell: View?, active: Boolean) {
+    /** 海报选中态：外框柔和放大 1.06 + 暖金 3dp 描边 + 阴影；封面本身不动 */
+    private fun highlightPosterCell(cell: View?, active: Boolean, radiusDp: Int = Ui.R_POSTER) {
         if (cell == null) return
         val pl = cell.paddingLeft; val pt = cell.paddingTop
         val pr = cell.paddingRight; val pb = cell.paddingBottom
         cell.background = if (active) {
-            Ui.bg(this, Color.TRANSPARENT, Ui.R_POSTER, 0, 2, Ui.ACCENT)
+            Ui.bg(this, Color.TRANSPARENT, radiusDp, 0, 3, Ui.ACCENT)
         } else {
-            Ui.bg(this, Color.TRANSPARENT, Ui.R_POSTER)
+            Ui.bg(this, Color.TRANSPARENT, radiusDp)
         }
         cell.setPadding(pl, pt, pr, pb)
-        val s = if (active) 1.05f else 1f
-        val z = if (active) dp(10).toFloat() else 0f
+        val s = if (active) 1.06f else 1f
+        val z = if (active) dp(12).toFloat() else 0f
         if (cell.isAttachedToWindow) {
-            cell.animate().scaleX(s).scaleY(s).translationZ(z).setDuration(140).start()
+            cell.animate().scaleX(s).scaleY(s).translationZ(z)
+                .setDuration(if (active) 180L else 120L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+                .start()
         } else {
             cell.scaleX = s; cell.scaleY = s; cell.translationZ = z
         }
@@ -4915,9 +5062,8 @@ class MainActivity : Activity() {
         } else {
             item?.cover.orEmpty()
         }
-        val category = "动画片"
-        val outlineOff = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_CARD)
-        val outlineOn = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_CARD, 0, 2, ACCENT)
+        val outlineOff = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_HERO)
+        val outlineOn = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_HERO, 0, 3, Ui.ACCENT)
         val outer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(200),
@@ -4944,7 +5090,7 @@ class MainActivity : Activity() {
             clipToOutline = true
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(Ui.R_CARD).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(Ui.R_HERO).toFloat())
                 }
             }
         }
@@ -5009,43 +5155,25 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(44), dp(24), dp(24), dp(24))
         }
-        info.addView(TextView(this).apply {
-            text = if (entry != null) "继续看" else "今日精选 · $category"
-            setTextSize(13f)
-            setTextColor(Ui.SUN)
-            paint.isFakeBoldText = true
-            letterSpacing = 0.08f
-        })
+        // 首页只留应用名 / 片名 / 操作按钮：宣传语和「点一下…」这类说明性副标题全部去掉
         info.addView(TextView(this).apply {
             text = title
             setTextSize(34f)
             setTextColor(TEXT_COLOR)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(6), 0, 0)
             paint.isFakeBoldText = true
         })
         val pct = if (entry != null && entry.durationMs > 0) {
             ((entry.positionMs * 100) / entry.durationMs).toInt().coerceIn(0, 100)
         } else -1
         info.addView(TextView(this).apply {
-            text = when {
-                entry != null && entry.positionMs > 0 ->
-                    "上次看到 " + clockText(entry.positionMs) + " · 点一下接着看"
-                entry != null -> "点一下接着看"
-                else -> "点一下，直接开始播放"
-            }
-            setTextSize(14f)
-            setTextColor(Ui.TEXT_DIM)
-            setPadding(0, dp(8), 0, 0)
-        })
-        info.addView(TextView(this).apply {
             text = if (entry != null) "▶  继续播放" else "▶  开始播放"
             setTextSize(15f)
             setTextColor(INK)
             gravity = Gravity.CENTER
             setPadding(dp(24), 0, dp(24), 0)
-            background = Ui.bg(this@MainActivity, ACCENT, 22)
+            background = Ui.bg(this@MainActivity, ACCENT, Ui.R_BTN)
             isFocusable = false
             isClickable = false
         }, LinearLayout.LayoutParams(
@@ -5442,33 +5570,25 @@ class MainActivity : Activity() {
         val minutes = (ms / 60_000L).toInt()
         val limit = prefs.dailyLimitMinutes
         val progress = if (limit > 0) (ms.toFloat() / (limit * 60_000f)).coerceIn(0f, 1f) else 0f
-        val title = when {
-            ms <= 0L -> "今天还没看动画"
-            minutes == 0 -> "今天看动画不到 1 分钟"
-            else -> "今天看动画 $minutes 分钟"
-        }
+        val title = if (limit > 0) "今天 $minutes / $limit 分钟" else "今天 $minutes 分钟"
         val subtitle: String
         val tint: Int
         when {
             limit <= 0 -> {
-                subtitle = "不限时长，慢慢看"
+                subtitle = "不限时长"
                 tint = ACCENT
             }
             ms >= limit * 60_000L -> {
-                subtitle = "看够啦，休息一下吧"
+                subtitle = "已达今日上限"
                 tint = Ui.DANGER
             }
             // 75% 就开始提醒，不等到「正好满」才变脸：孩子看到颜色变了还有缓冲
             progress >= 0.75f -> {
-                subtitle = "快到休息时间啦"
+                subtitle = "快到上限"
                 tint = Ui.SUN
             }
-            ms <= 0L -> {
-                subtitle = "想看就点下面的动画片"
-                tint = ACCENT
-            }
             else -> {
-                subtitle = "离休息还有一会儿"
+                subtitle = "今日观看"
                 tint = ACCENT
             }
         }
@@ -5708,15 +5828,6 @@ class MainActivity : Activity() {
             text = s
             setTextSize(26f)
         })
-        wordCol.addView(TextView(this).apply {
-            text = "儿童电视"
-            setTextSize(12f)
-            setTextColor(INK)
-            setPadding(dp(9), dp(3), dp(9), dp(3))
-            background = Ui.bg(this@MainActivity, ACCENT, 8)
-        }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { leftMargin = dp(10) })
         brand.addView(wordCol)
         header.addView(brand, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -5802,45 +5913,8 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(14), 0, dp(6))
         }
-        val tabPill = TextView(this).apply {
-            text = "动画片"
-            setTextSize(15f)
-            setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setTextColor(Ui.ON_ACCENT)
-            setPadding(dp(22), 0, dp(22), 0)
-            isFocusable = true
-            isFocusableInTouchMode = true
-            setOnClickListener { switchCategory("anime", "动漫") }
-            applyFocusStyle(
-                this, Ui.CORAL, this,
-                normalText = Ui.ON_ACCENT,
-                focusedBg = Ui.CORAL,
-                focusScale = 1.04f, inset = 0,
-                focusedOutline = Ui.BRIGHT, radiusDp = 21,
-            )
-            setOnKeyListener { _, code, ev ->
-                if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-                when (code) {
-                    KeyEvent.KEYCODE_DPAD_UP -> { heroView.requestFocus(); true }
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> { settingsBtn.requestFocus(); true }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> {
-                        val g = gridRef
-                        if (g != null) {
-                            if (g.selectedItemPosition == android.widget.AdapterView.INVALID_POSITION &&
-                                g.count > 0
-                            ) g.setSelection(0)
-                            g.requestFocus()
-                            true
-                        } else false
-                    }
-                    else -> false
-                }
-            }
-        }
-        tabs.addView(tabPill, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
-        ))
+        // 分类胶囊整行去掉：首页只有「动画片」一类，再放一个页签没有任何信息量。
+        // 这一行只留家长用的设置 / 搜索，右边缘贴齐海报墙。
         tabs.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         tabs.addView(settingsBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
@@ -5891,7 +5965,10 @@ class MainActivity : Activity() {
 
         selectedPosterCell = null
         var pageScrollRef: android.widget.ScrollView? = null
-        val grid = posterGrid(6).apply {
+        // 首页海报墙固定 4 列、2:3 大海报，列间距统一走 Ui.GAP_M
+        val grid = posterGrid(4).apply {
+            horizontalSpacing = dp(Ui.GAP_M)
+            verticalSpacing = dp(Ui.GAP_M)
             setSelector(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             adapter = recommendAdapter()
             setOnItemClickListener { _, _, pos, _ ->
@@ -5902,9 +5979,9 @@ class MainActivity : Activity() {
                     parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long,
                 ) {
                     val old = selectedPosterCell
-                    if (old != null && old !== view) highlightPosterCell(old, false)
+                    if (old != null && old !== view) highlightPosterCell(old, false, Ui.R_CARD)
                     selectedPosterCell = view
-                    if (view != null) highlightPosterCell(view, hasFocus())
+                    if (view != null) highlightPosterCell(view, hasFocus(), Ui.R_CARD)
                     val g = parent as? android.widget.GridView
                     val sc = pageScrollRef
                     if (g != null && sc != null && view != null && hasFocus()) {
@@ -5924,28 +6001,28 @@ class MainActivity : Activity() {
                 }
 
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {
-                    highlightPosterCell(selectedPosterCell, false)
+                    highlightPosterCell(selectedPosterCell, false, Ui.R_CARD)
                     selectedPosterCell = null
                 }
             })
             setOnFocusChangeListener { _, hasFocus ->
-                // 焦点从分类胶囊落到网格时，GridView 未必自动选中第一张；
+                // 焦点从操作行落到网格时，GridView 未必自动选中第一张；
                 // 没有 selectedItem 的话 OK 键不会触发 onItemClick（表现为按了没反应）。
                 if (hasFocus && selectedItemPosition == android.widget.AdapterView.INVALID_POSITION) {
                     setSelection(0)
                 }
-                highlightPosterCell(selectedPosterCell, hasFocus)
+                highlightPosterCell(selectedPosterCell, hasFocus, Ui.R_CARD)
             }
             setOnKeyListener { _, code, ev ->
                 if (code == KeyEvent.KEYCODE_DPAD_UP && ev.action == KeyEvent.ACTION_DOWN &&
                     selectedItemPosition < numColumns
                 ) {
-                    // 第一排往上：按列位置回到分类行对应的按钮，焦点不会乱跳
+                    // 第一排往上：按列位置回到操作行对应的按钮，其余列回大图，焦点不会乱跳
                     val col = selectedItemPosition.coerceAtLeast(0) % numColumns
                     when {
                         col >= numColumns - 1 -> searchBtn.requestFocus()
                         col >= numColumns - 2 -> settingsBtn.requestFocus()
-                        else -> tabPill.requestFocus()
+                        else -> heroView.requestFocus()
                     }
                     true
                 } else {
@@ -5961,7 +6038,7 @@ class MainActivity : Activity() {
 
         heroView.setOnKeyListener { _, code, ev ->
             if (code == KeyEvent.KEYCODE_DPAD_DOWN && ev.action == KeyEvent.ACTION_DOWN) {
-                tabPill.requestFocus()
+                settingsBtn.requestFocus()
                 true
             } else if (code == KeyEvent.KEYCODE_DPAD_RIGHT && ev.action == KeyEvent.ACTION_DOWN) {
                 // 右边是「继续观看」面板，没有历史时回到默认的焦点搜索
@@ -5987,7 +6064,7 @@ class MainActivity : Activity() {
         settingsBtn.setOnKeyListener { _, code, ev ->
             if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
             when (code) {
-                KeyEvent.KEYCODE_DPAD_LEFT -> { tabPill.requestFocus(); true }
+                KeyEvent.KEYCODE_DPAD_LEFT -> false
                 KeyEvent.KEYCODE_DPAD_RIGHT -> { searchBtn.requestFocus(); true }
                 KeyEvent.KEYCODE_DPAD_UP -> {
                     if (resumeRows.isNotEmpty()) resumeRows.last().requestFocus()
@@ -6032,7 +6109,7 @@ class MainActivity : Activity() {
         // 初始焦点：大图（遥控器一按就是「播放」），比落在海报上更符合参考图的用法
         root.postDelayed({
             heroView.requestFocus()
-            highlightPosterCell(selectedPosterCell, true)
+            highlightPosterCell(selectedPosterCell, true, Ui.R_CARD)
         }, 120)
     }
 
@@ -6281,7 +6358,7 @@ class MainActivity : Activity() {
                                     ?: g.getChildAt(sel - g.firstVisiblePosition)
                                 if (v != null) {
                                     selectedPosterCell = v
-                                    highlightPosterCell(v, true)
+                                    highlightPosterCell(v, true, Ui.R_CARD)
                                 }
                             }
                         }
@@ -6309,10 +6386,10 @@ class MainActivity : Activity() {
         override fun getItemId(position: Int) = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val holder = (convertView?.tag as? PosterHolder) ?: buildPoster()
+            val holder = (convertView?.tag as? PosterHolder) ?: buildKidsPoster()
             val item = recommendItems[position]
             // 只显示海报 + 片名，不显示评分/年份/集数
-            bindPoster(holder, item.cover, item.title)
+            bindKidsPoster(holder, item.cover, item.title)
             holder.cell.setOnClickListener { quickPlay(item.title) }
             return holder.cell
         }
