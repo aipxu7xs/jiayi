@@ -16,23 +16,30 @@ import android.graphics.drawable.InsetDrawable
  */
 object Ui {
 
-    /* 背景分三层：页面底 / 卡片 / 浮起的控件 */
-    val BG = 0xFF0B101A.toInt()
-    val SURFACE = 0xFF141C2A.toInt()
-    val SURFACE_HI = 0xFF1E293B.toInt()
-    val STROKE = 0xFF2A3A52.toInt()
+    /* 背景分三层：页面底 / 卡片 / 浮起的控件 —— 儿童版换成葡萄紫夜空，比纯黑活泼 */
+    val BG = 0xFF1B1250.toInt()
+    val SURFACE = 0xFF271C6B.toInt()
+    val SURFACE_HI = 0xFF352887.toInt()
+    val STROKE = 0xFF4C3BB0.toInt()
 
     /* 文字按重要程度分三级（再加一级极弱用于页脚） */
-    val TEXT = 0xFFF1F5F9.toInt()
-    val TEXT_DIM = 0xFF94A3B8.toInt()
-    val TEXT_FAINT = 0xFF64748B.toInt()
+    val TEXT = 0xFFFFF8E7.toInt()
+    val TEXT_DIM = 0xFFC9C2F0.toInt()
+    val TEXT_FAINT = 0xFF8E88C7.toInt()
 
-    /* 强调色与语义色 */
-    val ACCENT = 0xFF38BDF8.toInt()
-    val ON_ACCENT = 0xFF04121B.toInt()
-    val BRIGHT = 0xFFE0F2FE.toInt()
-    val DANGER = 0xFFF87171.toInt()
+    /* 强调色与语义色：糖纸色系，给孩子看的界面不用灰蓝 */
+    val ACCENT = 0xFFFFC93C.toInt()
+    val ON_ACCENT = 0xFF2A1B00.toInt()
+    val BRIGHT = 0xFFFFE9A8.toInt()
+    val DANGER = 0xFFFF6B6B.toInt()
     val OK = 0xFF4ADE80.toInt()
+
+    /* 分类各自一色：动画片珊瑚、电影柠檬、剧集天蓝、综艺葡萄 */
+    val CORAL = 0xFFFF7A45.toInt()
+    val SUN = 0xFFFFC93C.toInt()
+    val SKY = 0xFF4CC9F0.toInt()
+    val PURPLE = 0xFFA78BFA.toInt()
+    val PINK = 0xFFFF6FA5.toInt()
 
     /* 间距（dp） */
     const val PAD_H = 40
@@ -40,11 +47,19 @@ object Ui {
     const val GAP_S = 10
     const val GAP_M = 16
 
-    /* 圆角（dp） */
-    const val R_CARD = 12
-    const val R_BTN = 10
+    /* 圆角（dp）：卡片 16–18、海报 12、头像 22，亲和不尖锐 */
+    const val R_CARD = 18
+    const val R_POSTER = 12
+    const val R_AVATAR = 22
+    const val R_BTN = 12
 
     fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density).toInt()
+
+    /** 整屏底色：左上偏亮、右下压暗的紫罗兰渐变，比平涂更有层次 */
+    fun screenBg(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(0xFF2E1D86.toInt(), 0xFF1B1250.toInt(), 0xFF120B3C.toInt()),
+    )
 
     /** 圆角纯色背景；insetDp > 0 时四周留白，相邻控件之间自然有缝 */
     fun bg(

@@ -21,8 +21,8 @@ android {
         // 23 = Android 6.0：Media3 的下限之上，老盒子都能装
         minSdk = 23
         targetSdk = 37
-        versionCode = 104
-        versionName = "1.3.1"
+        versionCode = 130
+        versionName = "1.4.25-mod"
     }
 
     // release 签名从 local.properties 读（keystore 与密码都不入库）；
@@ -86,6 +86,8 @@ android {
 
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // FileProvider（应用内更新把 APK 交给系统安装器，Android 7+ 不能用 file://）
+    implementation("androidx.core:core:1.13.1")
     // 原生播放：ExoPlayer 对 HLS 的容错远好于 MediaPlayer，H.265 取决于 SoC 硬解
     implementation("androidx.media3:media3-exoplayer:1.9.4")
     implementation("androidx.media3:media3-exoplayer-hls:1.9.4")
@@ -93,3 +95,9 @@ dependencies {
     // 二维码生成（纯 Java，仅 core，不含 Android 集成包）
     implementation("com.google.zxing:core:3.5.3")
 }
+
+
+
+
+
+

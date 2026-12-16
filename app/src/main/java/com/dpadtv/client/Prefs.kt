@@ -4,6 +4,38 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** 一个可持续管理的订阅源：URL + 显示名 + 上次刷新结果。导入后按地址增量合并进片源/直播源。 */
+data class Subscription(
+    val url: String,
+    val name: String = "",
+    val enabled: Boolean = true,
+    val lastSyncAt: Long = 0L,
+    val lastCount: Int = 0,
+    val lastError: String = "",
+) {
+    val label: String get() = name.ifEmpty { url.substringAfter("//").substringBefore('/') }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("url", url); put("name", name); put("enabled", enabled)
+        put("lastSyncAt", lastSyncAt); put("lastCount", lastCount); put("lastError", lastError)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): Subscription? {
+            val u = o.optString("url", "")
+            if (u.isEmpty()) return null
+            return Subscription(
+                url = u,
+                name = o.optString("name", ""),
+                enabled = o.optBoolean("enabled", true),
+                lastSyncAt = o.optLong("lastSyncAt", 0L),
+                lastCount = o.optInt("lastCount", 0),
+                lastError = o.optString("lastError", ""),
+            )
+        }
+    }
+}
+
 /** App 本地观看历史条目。完全本地，不与网页版/其它设备同步。 */
 data class HistoryEntry(
     val title: String,
@@ -270,15 +302,26 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("decode_mode", 0)
         set(v) = sp.edit().putInt("decode_mode", v).apply()
 
-    /** 播放磁盘缓存上限（MB），默认 2048 */
+    /** 播放磁盘缓存上限（MB），默认 512；只允许 PlaybackCache.LIMIT_OPTIONS_MB 里的档位 */
     var cacheLimitMb: Int
-        get() = sp.getInt("cache_limit_mb", 2048)
+        get() = sp.getInt("cache_limit_mb", PlaybackCache.DEFAULT_MAX_MB)
+            .let { if (it in PlaybackCache.LIMIT_OPTIONS_MB) it else PlaybackCache.DEFAULT_MAX_MB }
         set(v) = sp.edit().putInt("cache_limit_mb", v).apply()
 
     /** 首页右上角更新提示开关（关闭后只在设置页页脚显示红点） */
     var updateBannerEnabled: Boolean
         get() = sp.getBoolean("update_banner", true)
         set(v) = sp.edit().putBoolean("update_banner", v).apply()
+
+    /** 遥控器按键音（焦点移动 / 确认）；晚上怕吵到孩子可以关 */
+    var soundEffects: Boolean
+        get() = sp.getBoolean("sound_effects", true)
+        set(v) = sp.edit().putBoolean("sound_effects", v).apply()
+
+    /** 看动画时的互动问答（每集看满 2 分钟后出现一次，之后每 10 分钟一次） */
+    var quizEnabled: Boolean
+        get() = sp.getBoolean("quiz_enabled", true)
+        set(v) = sp.edit().putBoolean("quiz_enabled", v).apply()
 
     /** 已经看过详情的版本 tag，用于把胶囊从"未读"变成普通状态 */
     var updateBannerSeen: String
@@ -293,10 +336,33 @@ class Prefs(ctx: Context) {
     var latestUrl: String
         get() = sp.getString("latest_url", "") ?: ""
         set(v) = sp.edit().putString("latest_url", v).apply()
+
+    /** 新版本 APK 的直链：有它就能在应用内下载安装，不用再扫码/拷 U 盘 */
+    var latestApk: String
+        get() = sp.getString("latest_apk", "") ?: ""
+        set(v) = sp.edit().putString("latest_apk", v).apply()
+
+    /**
+     * 更新地址（可留空）。三种都认：更新描述 JSON、APK 直链、GitHub release 页面。
+     * 留空时默认走「服务器地址 + /api/app/update」。
+     */
+    var updateManifest: String
+        get() = sp.getString("update_manifest", "") ?: ""
+        set(v) = sp.edit().putString("update_manifest", v.trim()).apply()
     /** 远端最新 tag（空表示已是最新或还没检查过） */
     var latestTag: String
         get() = sp.getString("latest_tag", "") ?: ""
         set(v) = sp.edit().putString("latest_tag", v).apply()
+
+    /** 远端最新版本的 versionCode（0 = 服务端没给） */
+    var latestCode: Int
+        get() = sp.getInt("latest_code", 0)
+        set(v) = sp.edit().putInt("latest_code", v).apply()
+
+    /** 这次更新是不是强制：true 时启动就拦在更新页，不装不让用 */
+    var latestForce: Boolean
+        get() = sp.getBoolean("latest_force", false)
+        set(v) = sp.edit().putBoolean("latest_force", v).apply()
 
     /** 上次检查更新的时间戳，避免每次启动都请求 */
     var lastUpdateCheck: Long
@@ -357,6 +423,248 @@ class Prefs(ctx: Context) {
         sp.edit().putString("home_bar_hidden", ids.joinToString(",")).apply()
     }
 
+    /* --------------------------------------------------------- 订阅源（改造新增） */
+
+    fun subscriptions(): MutableList<Subscription> {
+        val text = sp.getString("subscriptions", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(text)
+            (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { Subscription.fromJson(it) } }
+                .toMutableList()
+        } catch (_: Exception) {
+            ArrayList()
+        }
+    }
+
+    fun saveSubscriptions(list: List<Subscription>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("subscriptions", arr.toString()).apply()
+    }
+
+    /** 按 URL 去重添加订阅源，返回真正新增的条数 */
+    fun addSubscriptions(newOnes: List<Subscription>): Int {
+        val list = subscriptions()
+        val existing = list.map { it.url }.toHashSet()
+        var added = 0
+        for (s in newOnes) {
+            if (existing.add(s.url)) {
+                list.add(s)
+                added++
+            }
+        }
+        saveSubscriptions(list)
+        return added
+    }
+
+    /** 更新某条订阅的刷新结果（按 url 定位） */
+    fun updateSubscription(url: String, transform: (Subscription) -> Subscription) {
+        val list = subscriptions()
+        val idx = list.indexOfFirst { it.url == url }
+        if (idx >= 0) {
+            list[idx] = transform(list[idx])
+            saveSubscriptions(list)
+        }
+    }
+
+    /* --------------------------------------------------------- NAS 同步（改造新增） */
+
+    var nasUrl: String
+        get() = sp.getString("nas_url", "") ?: ""
+        set(v) = sp.edit().putString("nas_url", v.trim().trimEnd('/')).apply()
+
+    var nasUser: String
+        get() = sp.getString("nas_user", "") ?: ""
+        set(v) = sp.edit().putString("nas_user", v).apply()
+
+    var nasPassword: String
+        get() = sp.getString("nas_password", "") ?: ""
+        set(v) = sp.edit().putString("nas_password", v).apply()
+
+    var nasRemotePath: String
+        get() = sp.getString("nas_path", "/dpadtv/sync.json") ?: "/dpadtv/sync.json"
+        set(v) = sp.edit().putString("nas_path", if (v.startsWith("/")) v else "/$v").apply()
+
+    var nasLastSync: Long
+        get() = sp.getLong("nas_last_sync", 0L)
+        set(v) = sp.edit().putLong("nas_last_sync", v).apply()
+
+    /** 首页直播入口是否显示（用户当前不看直播，可隐藏但数据保留） */
+    var liveVisible: Boolean
+        get() = sp.getBoolean("live_visible", true)
+        set(v) = sp.edit().putBoolean("live_visible", v).apply()
+
+    /* --------------------------------------------------------- 观看时长（改造新增） */
+
+    /**
+     * 今日已看时长（毫秒）。只记「真正在播」的时间，暂停、缓冲、退出都不算。
+     *
+     * 存两个 key：watch_day 记日期、watch_ms 记毫秒。读的时候先比日期 ——
+     * 跨天不用闹钟/后台服务去清零，第二天一读自然就是 0，杀进程也挡不住归零。
+     * 日期用本地时区，跟家长眼里的「今天」一致。
+     */
+    fun todayWatchMs(): Long =
+        if (sp.getString("watch_day", "") == todayKey()) sp.getLong("watch_ms", 0L) else 0L
+
+    /** 累加观看时长；跨天时先归零再加，避免昨天的量算到今天头上 */
+    fun addWatchMs(delta: Long) {
+        if (delta <= 0L) return
+        val day = todayKey()
+        val last = sp.getString("watch_day", "") ?: ""
+        val base = if (last == day) {
+            sp.getLong("watch_ms", 0L)
+        } else {
+            // 跨天：把昨天的量留一份给「比昨天」对比，今天的计数从 0 起
+            if (last.isNotEmpty()) sp.edit().putLong("watch_ms_prev", sp.getLong("watch_ms", 0L)).apply()
+            0L
+        }
+        sp.edit().putString("watch_day", day).putLong("watch_ms", base + delta).apply()
+    }
+
+    fun resetTodayWatch() {
+        sp.edit().putString("watch_day", todayKey()).putLong("watch_ms", 0L).apply()
+    }
+
+    /** 每日观看上限（分钟）；0 = 不限制，胶囊只报数、不催休息 */
+    var dailyLimitMinutes: Int
+        get() = sp.getInt("daily_limit_min", 60)
+        set(v) = sp.edit().putInt("daily_limit_min", v.coerceIn(0, 600)).apply()
+
+    /** 首页是否显示「今天看动画 N 分钟」胶囊（家长嫌碍眼可关） */
+    var watchCapsuleVisible: Boolean
+        get() = sp.getBoolean("watch_capsule", true)
+        set(v) = sp.edit().putBoolean("watch_capsule", v).apply()
+
+    /** 昨天的观看时长，给「比昨天少看 5 分钟」这类对比用 */
+    fun yesterdayWatchMs(): Long = sp.getLong("watch_ms_prev", 0L)
+
+    private fun todayKey(): String {
+        val c = java.util.Calendar.getInstance()
+        return String.format(
+            java.util.Locale.US, "%04d-%02d-%02d",
+            c.get(java.util.Calendar.YEAR),
+            c.get(java.util.Calendar.MONTH) + 1,
+            c.get(java.util.Calendar.DAY_OF_MONTH),
+        )
+    }
+
+    /** 把需要跨设备同步的数据打成一份快照 JSON。playUrl 是明文 key，不哈希，跨设备才能对上。 */
+    fun exportSnapshot(): JSONObject {
+        val progress = JSONObject()
+        sp.all.keys.filter { it.startsWith("pos:") }.forEach { k ->
+            progress.put(k.removePrefix("pos:"), sp.getLong(k, 0L))
+        }
+        val history = JSONArray()
+        history().forEach { e ->
+            history.put(JSONObject().put("title", e.title).put("playUrl", e.playUrl)
+                .put("positionMs", e.positionMs).put("durationMs", e.durationMs)
+                .put("updatedAt", e.updatedAt).put("cover", e.cover))
+        }
+        val src = JSONArray()
+        sources().forEach { src.put(it.toJson()) }
+        val live = JSONArray()
+        liveSources().forEach { live.put(JSONObject().put("name", it.name).put("url", it.url)) }
+        val subs = JSONArray()
+        subscriptions().forEach { subs.put(it.toJson()) }
+        val fav = JSONArray()
+        favorites().forEach { fav.put(it.toJson()) }
+        val search = JSONArray()
+        searchHistory().forEach { search.put(it) }
+        return JSONObject()
+            .put("format", "dpadtv-sync-v1")
+            .put("exportedAt", System.currentTimeMillis())
+            .put("sources", src)
+            .put("liveSources", live)
+            .put("subscriptions", subs)
+            .put("favorites", fav)
+            .put("history", history)
+            .put("progress", progress)
+            .put("searchHistory", search)
+            .put("homeBarOrder", homeBarOrder().joinToString(","))
+            .put("homeBarHidden", homeBarHidden().joinToString(","))
+    }
+
+    /**
+     * 从快照恢复。strategy=merge 时片源/订阅/直播按 URL 合并、历史按播放地址合并取新；
+     * strategy=replace 时先清本地再整体写入。返回导入条数摘要。
+     */
+    fun importSnapshot(json: JSONObject, replace: Boolean): String {
+        if ("dpadtv-sync-v1" != json.optString("format", "")) {
+            throw IllegalArgumentException("不是 DpadTV 同步快照（format 不匹配）")
+        }
+        val srcArr = json.optJSONArray("sources") ?: JSONArray()
+        val srcList = (0 until srcArr.length()).mapNotNull { i -> srcArr.optJSONObject(i)?.let { SourceConfig.fromJson(it) } }
+        val subArr = json.optJSONArray("subscriptions") ?: JSONArray()
+        val subList = (0 until subArr.length()).mapNotNull { i -> subArr.optJSONObject(i)?.let { Subscription.fromJson(it) } }
+        val liveArr = json.optJSONArray("liveSources") ?: JSONArray()
+        val liveList = (0 until liveArr.length()).mapNotNull { i ->
+            val o = liveArr.optJSONObject(i) ?: return@mapNotNull null
+            val u = o.optString("url", "")
+            if (u.isEmpty()) null else LiveSource(o.optString("name", ""), u)
+        }
+        val favArr = json.optJSONArray("favorites") ?: JSONArray()
+        val favList = (0 until favArr.length()).mapNotNull { i -> favArr.optJSONObject(i)?.let { FavLive.fromJson(it) } }
+        val histArr = json.optJSONArray("history") ?: JSONArray()
+        val histList = (0 until histArr.length()).mapNotNull { i ->
+            val o = histArr.optJSONObject(i) ?: return@mapNotNull null
+            val u = o.optString("playUrl", "")
+            if (u.isEmpty()) null else HistoryEntry(
+                o.optString("title", ""), u, o.optLong("positionMs", 0),
+                o.optLong("durationMs", 0), o.optLong("updatedAt", 0), o.optString("cover", ""),
+            )
+        }
+
+        if (replace) {
+            saveSources(srcList)
+            saveSubscriptions(subList)
+            saveLiveSources(liveList)
+            saveFavorites(favList)
+            clearHistory()
+            histList.forEach { upsertHistory(it) }
+            val progress = json.optJSONObject("progress") ?: JSONObject()
+            clearAllProgress()
+            val e = sp.edit()
+            progress.keys().forEach { k -> e.putLong("pos:$k", progress.optLong(k, 0L)) }
+            e.apply()
+            val searchArr = json.optJSONArray("searchHistory") ?: JSONArray()
+            clearSearchHistory()
+            val sList = (0 until searchArr.length()).map { searchArr.optString(it, "") }.filter { it.isNotEmpty() }
+            if (sList.isNotEmpty()) sp.edit().putString("search_history", sList.joinToString("\n")).apply()
+            json.optString("homeBarOrder", "").takeIf { it.isNotEmpty() }?.let { saveHomeBarOrder(it.split(",")) }
+            json.optString("homeBarHidden", "").takeIf { it.isNotEmpty() }?.let { saveHomeBarHidden(it.split(",").toSet()) }
+        } else {
+            addSources(srcList)
+            addSubscriptions(subList)
+            val curLive = liveSources().associateBy { it.url }.toMutableMap()
+            liveList.forEach { curLive.putIfAbsent(it.url, it) }
+            saveLiveSources(curLive.values.toList())
+            val curFav = favorites().associateBy { it.url }.toMutableMap()
+            favList.forEach { curFav.putIfAbsent(it.url, it) }
+            saveFavorites(curFav.values.toList())
+            histList.forEach { incoming ->
+                val local = history().firstOrNull { it.playUrl == incoming.playUrl }
+                if (local == null || incoming.updatedAt > local.updatedAt) upsertHistory(incoming)
+            }
+            val progress = json.optJSONObject("progress") ?: JSONObject()
+            val e = sp.edit()
+            progress.keys().forEach { k ->
+                val key = "pos:$k"
+                val local = sp.getLong(key, 0L)
+                val remote = progress.optLong(k, 0L)
+                if (remote > local) e.putLong(key, remote)
+            }
+            e.apply()
+            val searchArr = json.optJSONArray("searchHistory") ?: JSONArray()
+            val merged = searchHistory().toMutableList()
+            (0 until searchArr.length()).map { searchArr.optString(it, "") }.filter { it.isNotEmpty() }
+                .forEach { if (!merged.contains(it)) merged.add(it) }
+            while (merged.size > 12) merged.removeAt(merged.size - 1)
+            sp.edit().putString("search_history", merged.joinToString("\n")).apply()
+        }
+        nasLastSync = System.currentTimeMillis()
+        return "片源 ${srcList.size} · 订阅 ${subList.size} · 直播源 ${liveList.size} · 历史 ${histList.size}"
+    }
+
     /** 给某条历史补封面（历史页自动补图用） */
     fun updateHistoryCover(playUrl: String, cover: String) {
         val list = history()
@@ -376,10 +684,39 @@ class Prefs(ctx: Context) {
         }
         sp.edit().putString("history", arr.toString()).apply()
     }
+
+    /* --------------------------------------------------- 首页推荐缓存（秒开用） */
+
+    /**
+     * 上次成功拉到的首页推荐列表（按分类存）。
+     * 启动时先拿它把首页画出来，再去后台静默刷新；网络慢/接口抖动都不影响孩子先看到海报。
+     */
+    fun cachedRecommend(type: String): List<DoubanItem> {
+        val text = sp.getString("recommend_cache_$type", "") ?: ""
+        if (text.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(text)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val title = o.optString("title", "")
+                if (title.isEmpty()) null
+                else DoubanItem(title, o.optString("cover", ""), o.optString("rating", ""))
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveRecommendCache(type: String, items: List<DoubanItem>) {
+        if (items.isEmpty()) return
+        val arr = JSONArray()
+        items.forEach { arr.put(JSONObject().put("title", it.title).put("cover", it.cover).put("rating", it.rating)) }
+        sp.edit().putString("recommend_cache_$type", arr.toString()).apply()
+    }
 }
 
 object HomeBar {
-    val DEFAULT = listOf("movie", "tv", "anime", "show", "search", "live", "history", "sources", "setup")
+    val DEFAULT = listOf("movie", "tv", "anime", "show", "search", "history", "sources", "setup")
 
     /**
      * 把存下来的顺序和默认顺序合并。
@@ -404,7 +741,6 @@ object HomeBar {
         "anime" -> "动漫"
         "show" -> "综艺"
         "search" -> "搜索"
-        "live" -> "直播"
         "history" -> "继续"
         "sources" -> "片源"
         "setup" -> "设置"

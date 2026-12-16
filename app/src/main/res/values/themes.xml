@@ -2,12 +2,12 @@
 <resources>
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
         <item name="android:windowBackground">@android:color/black</item>
-        <item name="android:colorPrimary">#0b101a</item>
+        <item name="android:colorPrimary">#1B1250</item>
         <item name="android:colorPrimaryDark">#000000</item>
-        <item name="android:colorAccent">#38bdf8</item>
-        <item name="android:colorBackground">#0b101a</item>
-        <item name="android:textColorPrimary">#e5e7eb</item>
-        <item name="android:textColorSecondary">#94a3b8</item>
+        <item name="android:colorAccent">#FFC93C</item>
+        <item name="android:colorBackground">#1B1250</item>
+        <item name="android:textColorPrimary">#FFF8E7</item>
+        <item name="android:textColorSecondary">#C9C2F0</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:alertDialogTheme">@style/AppDialog</item>
@@ -15,17 +15,17 @@
 
     <!--
       对话框主题：系统 Material 对话框默认是灰底，和全站深色风格不一致。
-      这里统一成「比页面稍亮一点的卡片色 + 亮蓝强调色」，
+      这里统一成「比页面稍亮一点的卡片色 + 亮黄强调色」，
       所有 AlertDialog（来源筛选、片源操作、输入框等）都会跟着变。
     -->
     <style name="AppDialog" parent="@android:style/Theme.Material.Dialog.Alert">
         <item name="android:windowBackground">@drawable/dialog_bg</item>
-        <item name="android:colorBackground">#1a2233</item>
-        <item name="android:textColorPrimary">#e5e7eb</item>
-        <item name="android:textColorSecondary">#94a3b8</item>
-        <item name="android:colorAccent">#38bdf8</item>
-        <item name="android:colorControlHighlight">#1e3a5f</item>
-        <item name="android:divider">#334155</item>
+        <item name="android:colorBackground">#271C6B</item>
+        <item name="android:textColorPrimary">#FFF8E7</item>
+        <item name="android:textColorSecondary">#C9C2F0</item>
+        <item name="android:colorAccent">#FFC93C</item>
+        <item name="android:colorControlHighlight">#352887</item>
+        <item name="android:divider">#4C3BB0</item>
         <item name="android:dividerHeight">1dp</item>
     </style>
 </resources>

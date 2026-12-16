@@ -16,11 +16,28 @@ import java.io.File
  */
 object PlaybackCache {
 
-    /** 默认上限 2GB；实际值可在设置里改（Prefs.cacheLimitMb） */
-    private const val DEFAULT_MAX_MB = 2048
+    /** 默认上限 512MB（别开太大）；实际值可在设置里改（Prefs.cacheLimitMb） */
+    const val DEFAULT_MAX_MB = 512
+
+    /** 可选上限（MB），设置页和 Prefs 共用 */
+    val LIMIT_OPTIONS_MB = listOf(256, 512, 1024)
+
+    /** 看过的视频超过 48 小时没再看过，缓存自动清掉 */
+    const val RETENTION_MS = 48L * 60 * 60 * 1000
+
+    /** 自动清理的最小触发间隔，避免每次进播放器都扫一遍 */
+    private const val PURGE_THROTTLE_MS = 30L * 60 * 1000
 
     @Volatile
     private var instance: SimpleCache? = null
+
+    @Volatile
+    private var lastPurgeAt = 0L
+
+    fun limitLabel(mb: Int): String = when (mb) {
+        1024 -> "1 GB"
+        else -> "$mb MB"
+    }
 
     fun get(context: Context): SimpleCache {
         instance?.let { return it }
@@ -46,6 +63,90 @@ object PlaybackCache {
             instance = null
         }
         get(context)
+        val app = context.applicationContext
+        Thread({ runCatching { trimToLimit(app) } }, "cache-trim").start()
+    }
+
+    /**
+     * 后台清理两天内没再看过的视频缓存。
+     * 访问时间用 SimpleCache 每个分片自带的 lastTouchTimestamp：
+     * 命中缓存播放时它会刷新，所以一直有在看的视频不会被误删。
+     */
+    fun purgeExpiredAsync(context: Context) {
+        val app = context.applicationContext
+        val now = System.currentTimeMillis()
+        if (now - lastPurgeAt < PURGE_THROTTLE_MS) return
+        lastPurgeAt = now
+        Thread({
+            runCatching {
+                purgeExpired(app)
+                trimToLimit(app)
+            }
+        }, "cache-purge").start()
+    }
+
+    /**
+     * 把当前占用压到上限以内：按最久未访问排序删分片。
+     * LRU 淘汰器只在下一次写入时才触发；之前上限调小或版本升级改小默认上限后，
+     * 这里主动缩一次，不用等下次播放。
+     */
+    fun trimToLimit(context: Context): Long {
+        val cache = get(context)
+        val limitBytes = Prefs(context).cacheLimitMb * 1024L * 1024L
+        if (cache.cacheSpace <= limitBytes) return 0L
+        var freed = 0L
+        val entries = ArrayList<Pair<String, androidx.media3.datasource.cache.CacheSpan>>()
+        val keys = runCatching { cache.keys.toList() }.getOrDefault(emptyList())
+        for (key in keys) {
+            val spans = runCatching { cache.getCachedSpans(key)?.toList() }
+                .getOrNull().orEmpty()
+            for (span in spans) entries.add(key to span)
+        }
+        entries.sortBy { it.second.lastTouchTimestamp }
+        for ((key, span) in entries) {
+            if (cache.cacheSpace <= limitBytes) break
+            runCatching {
+                val len = span.length.coerceAtLeast(0L)
+                cache.removeSpan(span)
+                freed += len
+            }
+            val remain = runCatching { cache.getCachedSpans(key) }.getOrNull()
+            if (remain != null && remain.isEmpty()) {
+                runCatching { cache.removeResource(key) }
+            }
+        }
+        return freed
+    }
+
+    /** 立即执行一次过期清理，返回清理掉的字节数 */
+    fun purgeExpired(context: Context): Long {
+        val cache = get(context)
+        val now = System.currentTimeMillis()
+        var freed = 0L
+        val keys = runCatching { cache.keys.toList() }.getOrDefault(emptyList())
+        for (key in keys) {
+            val spans = runCatching { cache.getCachedSpans(key)?.toList() }
+                .getOrNull().orEmpty()
+            for (span in spans) {
+                val touched = if (span.lastTouchTimestamp > 0) {
+                    span.lastTouchTimestamp
+                } else {
+                    span.file?.lastModified() ?: 0L
+                }
+                if (touched > 0 && now - touched > RETENTION_MS) {
+                    runCatching {
+                        val len = span.length.coerceAtLeast(0L)
+                        cache.removeSpan(span)
+                        freed += len
+                    }
+                }
+            }
+            val remain = runCatching { cache.getCachedSpans(key) }.getOrNull()
+            if (remain != null && remain.isEmpty()) {
+                runCatching { cache.removeResource(key) }
+            }
+        }
+        return freed
     }
 
     /** 当前缓存占用（字节） */

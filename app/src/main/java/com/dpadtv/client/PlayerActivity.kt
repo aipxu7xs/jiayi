@@ -1,6 +1,11 @@
 package com.dpadtv.client
 
 import android.app.Activity
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -9,6 +14,8 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
+import android.widget.AdapterView
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
 import android.widget.GridView
@@ -63,6 +70,9 @@ class PlayerActivity : Activity() {
         /** 直播走服务端代理时要带的会话 cookie */
         const val EXTRA_COOKIE = "cookie"
 
+        /** 首页点海报直进播放器：只带片名，进来后再后台搜片源/详情，页面立刻显示缓冲中 */
+        const val EXTRA_PENDING_TITLE = "pending_title"
+
         /** 每一集 / 每个频道各自的标题，切台后片名跟着变 */
         const val EXTRA_ITEM_TITLES = "item_titles"
 
@@ -70,6 +80,13 @@ class PlayerActivity : Activity() {
         private const val HIDE_UI_DELAY_MS = 4_000L
         private const val HIDE_ACTIONS_DELAY_MS = 6_000L
         private const val TITLE_HOLD_MS = 3_000L
+
+        /** 一集里第一次互动问答：播到 2 分钟；之后每 10 分钟一次 */
+        private const val QUIZ_FIRST_MS = 120_000L
+        private const val QUIZ_EVERY_MS = 600_000L
+
+        /** 数字在屏幕上停留的时间 */
+        private const val QUIZ_HOLD_MS = 5_000L
     }
 
     private var player: ExoPlayer? = null
@@ -78,9 +95,11 @@ class PlayerActivity : Activity() {
     private lateinit var speedBadge: TextView
     private lateinit var progressRow: LinearLayout
     private lateinit var playPauseIcon: ImageView
-    private lateinit var seekBar: ProgressBar
-    private lateinit var timeText: TextView
+    private lateinit var seekBar: SeekView
+    private lateinit var progressTitle: TextView
+    private lateinit var progressSub: TextView
     private lateinit var bufferingBox: LinearLayout
+    private lateinit var bufferingSpinner: ProgressBar
     private lateinit var bufferingText: TextView
     private lateinit var speedText: TextView
     private lateinit var actionBar: LinearLayout
@@ -90,11 +109,54 @@ class PlayerActivity : Activity() {
     private lateinit var actionScroll: HorizontalScrollView
     private lateinit var seekHint: TextView
     private lateinit var pickerOverlay: FrameLayout
+    private lateinit var pickerPanel: LinearLayout
     private lateinit var pickerGrid: GridView
     private lateinit var pickerTitle: TextView
+    private lateinit var pickerSubtitle: TextView
+    private lateinit var pickerCountBadge: TextView
+    private lateinit var pickerGroupScroll: HorizontalScrollView
+    private lateinit var pickerGroupBar: LinearLayout
+    private lateinit var pickerHint: TextView
+    private var pickerGroup = 0
+    private var pickerRangeStart = 0
+    private var pickerRangeEnd = 0
+    private var pickerSelectedCell: View? = null
+    private val pickerPageSize = 30
     private lateinit var prefs: Prefs
+    private lateinit var rootView: FrameLayout
 
-    private var urls: List<String> = emptyList()
+    /* ---------------- 看动画互动问答 ---------------- */
+    private var quizShowing = false
+    private var quizWasPlaying = false
+    /** 只累计「真正在播」的毫秒数；拖动进度条造成的跳变不计入 */
+    private var quizPlayedMs = 0L
+    private var quizLastPos = -1L
+    private var quizTargetMs = QUIZ_FIRST_MS
+    private var quizNumber = 0
+    private var quizCountdownStart = 0L
+    /** 结束阶段（你答对了吗）独立计时，同样停留 5 秒再切回动画 */
+    private var quizOutroPhase = false
+    private var quizOutroAudioDone = false
+
+    private var quizOverlay: FrameLayout? = null
+    private var quizBubble: TextView? = null
+    private var quizNumberText: TextView? = null
+    private var quizDots: LinearLayout? = null
+    private var quizCountBar: ProgressBar? = null
+    private var quizHint: TextView? = null
+    private var quizFlipCard: FrameLayout? = null
+    private var quizAudio: MediaPlayer? = null
+
+    /** 首页直进模式：只有片名，进来后后台搜片源 */
+    private var pendingTitle = ""
+    /** 每一集的地址是否已经是可直接播放的直链（.m3u8/.mp4）；分享页需要后台解析 */
+    private var urlsResolved = BooleanArray(0)
+    private val resolvingIndices = HashSet<Int>()
+    private val resolvingCallbacks = HashMap<Int, MutableList<(Boolean) -> Unit>>()
+    private var resolverPool: java.util.concurrent.ExecutorService? = null
+    private var pendingSwitchToken: Any? = null
+
+    private var urls: MutableList<String> = mutableListOf()
     private var itemTitles: List<String> = emptyList()
     private var currentIndex = 0
     private var seriesTitle = ""
@@ -115,11 +177,34 @@ class PlayerActivity : Activity() {
     /** 网速实测：统计真正走网络（缓存未命中）的读取吞吐，见 NetSpeed.kt */
     private val netSpeedMeter = NetSpeedMeter()
 
+    /** 上一次结算观看时长的时间点（elapsedRealtime，不受系统改时间影响） */
+    private var watchLastTick = 0L
+
     private val saveTick = object : Runnable {
         override fun run() {
             persistProgress()
+            accrueWatchTime()
             handler.postDelayed(this, SAVE_INTERVAL_MS)
         }
+    }
+
+    /**
+     * 记「今天看了多久」。
+     *
+     * 跟着 saveTick 每 5 秒结一次账，用两次 tick 的真实间隔而不是写死 5 秒：
+     * 主线程被卡一下（切集、解码器重建）时写死 5 秒会多记，用 elapsedRealtime 差值才准。
+     * 只记 isPlaying 的那段 —— 暂停、缓冲、退到后台都不算，家长要的是「孩子看了多久」。
+     */
+    private fun accrueWatchTime() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = watchLastTick
+        watchLastTick = now
+        if (last == 0L) return
+        val p = player ?: return
+        if (!p.isPlaying) return
+        // 间隔超过两个周期说明中间被系统挂起/息屏过，按两个周期封顶，别凭空多记几分钟
+        val delta = (now - last).coerceIn(0L, SAVE_INTERVAL_MS * 2)
+        if (delta > 200L) prefs.addWatchMs(delta)
     }
 
     private val uiTick = object : Runnable {
@@ -131,9 +216,15 @@ class PlayerActivity : Activity() {
 
     private val speedTick = object : Runnable {
         override fun run() {
-            if (!::speedText.isInitialized || speedText.visibility != View.VISIBLE) return
+            if (!::speedText.isInitialized) return
             val bps = netSpeedMeter.bitsPerSecond()
-            speedText.text = if (bps != null) "网速 " + formatSpeed(bps) else "测速中…"
+            if (bps != null) {
+                speedText.text = "网速 " + formatSpeed(bps)
+                speedText.visibility = View.VISIBLE
+            } else {
+                // 还没采到样本就不要显示「测速中…」——会和「缓冲中…」叠成两行
+                speedText.visibility = View.GONE
+            }
             handler.postDelayed(this, 500)
         }
     }
@@ -176,11 +267,15 @@ class PlayerActivity : Activity() {
         hideSystemUi()
 
         prefs = Prefs(this)
-        urls = intent.getStringArrayListExtra(EXTRA_URLS)?.toList().orEmpty()
+        PlaybackCache.purgeExpiredAsync(this)
+        UiSound.init(this)
+        UiSound.enabled = prefs.soundEffects
+        urls = intent.getStringArrayListExtra(EXTRA_URLS)?.toMutableList() ?: mutableListOf()
         currentIndex = intent.getIntExtra(EXTRA_INDEX, 0).coerceIn(0, (urls.size - 1).coerceAtLeast(0))
         seriesTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         itemTitles = intent.getStringArrayListExtra(EXTRA_ITEM_TITLES)?.toList().orEmpty()
         coverUrl = intent.getStringExtra(EXTRA_COVER).orEmpty()
+        pendingTitle = intent.getStringExtra(EXTRA_PENDING_TITLE).orEmpty()
         fromStart = intent.getBooleanExtra(EXTRA_FROM_START, false)
         isLive = intent.getBooleanExtra(EXTRA_IS_LIVE, false)
         cookieHeader = intent.getStringExtra(EXTRA_COOKIE).orEmpty()
@@ -190,6 +285,7 @@ class PlayerActivity : Activity() {
         }
 
         val root = FrameLayout(this)
+        rootView = root
         root.setBackgroundColor(android.graphics.Color.BLACK)
         playerView = PlayerView(this).apply {
             useController = false
@@ -251,43 +347,74 @@ class PlayerActivity : Activity() {
             },
         )
 
-        // 进度条：左播放/暂停图标 + 进度 + 时间 + 倍速标签（都不可聚焦）
+        // 底部进度浮层：直接浮在画面上，无底板；靠文字阴影/发光保证亮画面也看得清
+        // 第一行片名，第二行清晰度 + 缓冲进度，下面自绘渐变进度条（圆点上有小人奔跑）
         progressRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(28), dp(10), dp(28), dp(10))
-            setBackgroundColor(0xB3000000.toInt())
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, 0)
             visibility = View.GONE
         }
+        val pHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val pTitleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        progressTitle = OutlineTextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(18f)
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        progressSub = OutlineTextView(this).apply {
+            setTextColor(0xF2FFFFFF.toInt())
+            setTextSize(12f)
+            setPadding(0, dp(3), 0, 0)
+            maxLines = 1
+        }
+        pTitleCol.addView(progressTitle)
+        pTitleCol.addView(progressSub)
+        pHeader.addView(
+            pTitleCol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
         playPauseIcon = ImageView(this).apply {
-            setPadding(0, 0, dp(12), 0)
+            setPadding(dp(12), 0, 0, 0)
         }
-        seekBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000
-            progressDrawable = getDrawable(R.drawable.player_progress)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        timeText = TextView(this).apply {
-            setTextColor(android.graphics.Color.WHITE)
-            setTextSize(14f)
-            setPadding(24, 0, 0, 0)
-        }
-        progressRow.addView(
+        pHeader.addView(
             playPauseIcon,
             LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
-        progressRow.addView(seekBar)
-        progressRow.addView(timeText)
+        progressRow.addView(
+            pHeader,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        seekBar = SeekView(this).apply {
+            max = 1000
+        }
+        progressRow.addView(
+            seekBar,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(94),
+            ).apply { topMargin = dp(4) },
+        )
         root.addView(
             progressRow,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM,
-            ),
+            ).apply {
+                leftMargin = dp(56); rightMargin = dp(56); bottomMargin = dp(26)
+            },
         )
 
         // 底部操作栏（默认隐藏）。单集影片没有「选集/上下集」，只留播放相关的项，
@@ -296,60 +423,7 @@ class PlayerActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        if (urls.size > 1) {
-            if (isLive) {
-                // 直播没有「集」，逐项就是频道。选集面板也不给：频道列表在直播页，
-                // 播放器里只需要前后切
-                actionBar.addView(actionButton("上一频道") {
-                    switchLiveChannel(-1)
-                    showActions()
-                })
-                actionBar.addView(actionButton("下一频道") {
-                    switchLiveChannel(1)
-                    showActions()
-                })
-            } else {
-                actionBar.addView(actionButton("选集") { showEpisodePicker() })
-                actionBar.addView(actionButton("上集") {
-                    if (player?.hasPreviousMediaItem() == true) {
-                        player?.seekToPreviousMediaItem()
-                    } else {
-                        toast("已是第一集")
-                    }
-                    showActions()
-                })
-                actionBar.addView(actionButton("下集") {
-                    if (player?.hasNextMediaItem() == true) {
-                        player?.seekToNextMediaItem()
-                    } else {
-                        toast("已是最后一集")
-                    }
-                    showActions()
-                })
-            }
-        }
-        // 直播不生成倍速按钮：直播流倍速没有意义（有些台还会因此音画不同步/直接断）
-        if (!isLive) {
-            speedActionBtn = actionButton("倍速 X1.00") { showSpeedMenu() }
-            actionBar.addView(speedActionBtn)
-        }
-        decodeActionBtn = actionButton(decodeLabel()) { showDecodeMenu() }
-        actionBar.addView(decodeActionBtn)
-        aspectActionBtn = actionButton(aspectLabel()) { showAspectMenu() }
-        actionBar.addView(aspectActionBtn)
-        actionBar.addView(actionButton("重播") {
-            player?.seekTo(currentIndex, 0L)
-            player?.play()
-            showActions()
-        })
-        actionBar.addView(actionButton("刷新") {
-            player?.let {
-                it.seekTo(currentIndex, it.currentPosition)
-                it.prepare()
-            }
-            toast("已重新加载")
-            showActions()
-        })
+        populateActionBar()
 
         actionScroll = HorizontalScrollView(this).apply {
             isFocusable = false
@@ -364,7 +438,7 @@ class PlayerActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM,
-            ).apply { bottomMargin = dp(56) },
+            ).apply { bottomMargin = dp(176) },
         )
 
         // 缓冲提示：转圈 + 文案 + 网速。原来只有一行字，看不出「是在转还是卡死了」
@@ -376,25 +450,26 @@ class PlayerActivity : Activity() {
             visibility = View.VISIBLE
         }
         speedText = TextView(this).apply {
-            setText("测速中…")
+            setText("")
             setTextColor(Ui.TEXT_DIM)
             setTextSize(13f)
             setPadding(0, dp(6), 0, 0)
             gravity = Gravity.CENTER_HORIZONTAL
-            visibility = View.VISIBLE
+            visibility = View.GONE
         }
-        bufferingBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(
-                ProgressBar(this@PlayerActivity).apply {
-                    indeterminateTintList = android.content.res.ColorStateList.valueOf(Ui.ACCENT)
-                },
-                LinearLayout.LayoutParams(dp(40), dp(40)).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    bottomMargin = dp(10)
-                },
-            )
+        bufferingSpinner = ProgressBar(this@PlayerActivity).apply {
+                indeterminateTintList = android.content.res.ColorStateList.valueOf(Ui.ACCENT)
+            }
+            bufferingBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(
+                    bufferingSpinner,
+                    LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        bottomMargin = dp(10)
+                    },
+                )
             // 必须显式给 WRAP_CONTENT：LinearLayout 竖直方向的默认 LayoutParams 宽度是
             // MATCH_PARENT，会让两行文字被按上面转圈的 40dp 宽度裁掉（实测只剩两个字）
             val wrap = LinearLayout.LayoutParams(
@@ -418,7 +493,7 @@ class PlayerActivity : Activity() {
             setTextSize(22f)
             setTextColor(Ui.BRIGHT)
             setPadding(dp(30), dp(16), dp(30), dp(16))
-            background = Ui.bg(this@PlayerActivity, 0xCC0B101A.toInt(), Ui.R_CARD)
+            background = Ui.bg(this@PlayerActivity, 0xCC1B1250.toInt(), Ui.R_CARD)
             visibility = View.GONE
         }
         root.addView(
@@ -435,11 +510,275 @@ class PlayerActivity : Activity() {
         setContentView(root)
 
         if (urls.isEmpty()) {
-            Toast.makeText(this, "没有播放地址", Toast.LENGTH_SHORT).show()
-            finish()
+            if (pendingTitle.isNotEmpty()) {
+                seriesTitle = pendingTitle
+                baseText = pendingTitle
+                titleText.text = pendingTitle
+                bufferingText.text = "正在加载片源…"
+                bufferingBox.visibility = View.VISIBLE
+                resolvePendingTitle(pendingTitle)
+            } else {
+                Toast.makeText(this, "没有播放地址", Toast.LENGTH_SHORT).show()
+                finish()
+            }
             return
         }
+        beginPlayback(urls.toList(), currentIndex)
+    }
 
+    /* ------------------------------------------------------------ 片源解析与起播 */
+
+    /** 分享页等非直链的地址不算可播，需要再抓一次页面换出 m3u8 */
+    private fun isDirectMediaUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains(".m3u8") || lower.contains(".mp4") ||
+            lower.contains("/api/m3u8?") || lower.endsWith("/m3u8")
+    }
+
+    private fun resolverExecutor(): java.util.concurrent.ExecutorService {
+        var pool = resolverPool
+        if (pool == null || pool.isShutdown) {
+            pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+            resolverPool = pool
+        }
+        return pool
+    }
+
+    /** 逐集解析：已解析的不重复请求；同一集并发请求会合并回调（回调在主线程） */
+    private fun ensureEpisodeResolved(index: Int, onDone: ((Boolean) -> Unit)? = null) {
+        if (index !in urls.indices) {
+            onDone?.invoke(false)
+            return
+        }
+        if (urlsResolved.getOrElse(index) { false }) {
+            onDone?.invoke(true)
+            return
+        }
+        if (onDone != null) {
+            resolvingCallbacks.getOrPut(index) { mutableListOf() }.add(onDone)
+        }
+        if (!resolvingIndices.add(index)) return
+        val raw = urls[index]
+        val api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
+        resolverExecutor().execute {
+            val out = runCatching { api.resolvePlayUrl(raw) }.getOrDefault(raw)
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                resolvingIndices.remove(index)
+                val ok = index in urls.indices && isDirectMediaUrl(out)
+                if (ok) {
+                    urls[index] = out
+                    if (index < urlsResolved.size) urlsResolved[index] = true
+                    val p = player
+                    if (p != null && index < p.mediaItemCount) {
+                        runCatching { p.replaceMediaItem(index, liveItem(out)) }
+                    }
+                }
+                val cbs = resolvingCallbacks.remove(index).orEmpty()
+                cbs.forEach { it(ok) }
+            }
+        }
+    }
+
+    /** 后台把整季剩下的分享页地址慢慢解析完，换集/自动连播时就不用再等 */
+    private fun preResolveEpisodes(priority: Int) {
+        if (isLive) return
+        val order = ArrayList<Int>(urls.size)
+        if (priority in urls.indices) order.add(priority)
+        for (i in urls.indices) if (i != priority) order.add(i)
+        for (i in order) {
+            if (!urlsResolved.getOrElse(i) { false }) ensureEpisodeResolved(i)
+        }
+    }
+
+    private fun beginPlayback(episodes: List<String>, startIndex: Int) {
+        if (episodes.isEmpty()) {
+            showFatalMessage("没有可播放的地址\n按返回键换一个")
+            return
+        }
+        urls = episodes.toMutableList()
+        urlsResolved = BooleanArray(urls.size) { isDirectMediaUrl(urls[it]) }
+        currentIndex = startIndex.coerceIn(0, urls.lastIndex)
+        populateActionBar()
+        hasError = false
+        titleText.setTextColor(Ui.TEXT)
+        baseText = labelFor(currentIndex)
+        titleText.text = baseText
+        bufferingText.text = "正在加载本集…"
+        bufferingBox.visibility = View.VISIBLE
+        preResolveEpisodes(currentIndex)
+        ensureEpisodeResolved(currentIndex) { ok ->
+            if (isFinishing || isDestroyed) return@ensureEpisodeResolved
+            if (!ok) {
+                showFatalMessage("播放地址解析失败\n按返回键换一个")
+            } else {
+                setupPlayerAndPlay()
+            }
+        }
+    }
+
+    /** 切集：已解析好的直接 seek；还没解析完的先显示缓冲中，解析完自动跳过去 */
+    private fun switchEpisode(index: Int, positionMs: Long = 0L) {
+        if (index !in urls.indices) return
+        val p = player
+        if (urlsResolved.getOrElse(index) { false }) {
+            pendingSwitchToken = null
+            p?.playWhenReady = true
+            p?.seekTo(index, positionMs)
+            bufferingText.text = "缓冲中…"
+            bufferingBox.visibility = View.VISIBLE
+            return
+        }
+        bufferingText.text = "正在加载本集…"
+        bufferingBox.visibility = View.VISIBLE
+        val token = Any()
+        pendingSwitchToken = token
+        ensureEpisodeResolved(index) { ok ->
+            if (pendingSwitchToken !== token) return@ensureEpisodeResolved
+            pendingSwitchToken = null
+            if (isFinishing || isDestroyed) return@ensureEpisodeResolved
+            if (!ok) {
+                bufferingBox.visibility = View.GONE
+                toast("这一集暂时解析失败，换一集试试")
+                return@ensureEpisodeResolved
+            }
+            val exo = player
+            if (exo != null) {
+                exo.playWhenReady = true
+                exo.seekTo(index, 0L)
+            }
+        }
+    }
+
+    /** 首页直进模式：立刻显示播放器页面，后台按片名搜片源、取详情，再交给分集解析 */
+    private fun resolvePendingTitle(title: String) {
+        val sources = prefs.sources().filter { it.enabled }
+        if (sources.isEmpty()) {
+            showFatalMessage("请让家长在设置里配置片源\n按返回键返回")
+            return
+        }
+        Thread {
+            var episodes: List<String> = emptyList()
+            var hitName = title
+            var hitPic = ""
+            var errMsg = ""
+            try {
+                val api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
+                // 优先 App 直连采集站（快、命中即停）；服务端聚合搜索慢且可能不可用，放兜底
+                var items = runCatching { api.localSearch(title, sources).items }
+                    .getOrDefault(emptyList())
+                if (items.isEmpty()) {
+                    items = runCatching { api.search(title, sources).items }
+                        .getOrDefault(emptyList())
+                }
+                // 选片优先级：完全同名 > 剧集动画 > 名称最短（防止把真人电影当成动画片）
+                val related = items.filter { it.name.contains(title) || title.contains(it.name) }
+                val isSeries = { s: SearchItem ->
+                    Regex("集|完结|连载").containsMatchIn(s.remarks) ||
+                        Regex("第.{1,3}季|全\\d+集|TV版|动画").containsMatchIn(s.name)
+                }
+                val hit = related.firstOrNull { it.name.trim() == title.trim() }
+                    ?: related.firstOrNull(isSeries)
+                    ?: related.minByOrNull { it.name.length }
+                if (hit != null) {
+                    hitName = hit.name
+                    hitPic = hit.pic
+                    val src = sources.firstOrNull { it.url == hit.sourceUrl }
+                        ?: SourceConfig(hit.sourceName, hit.sourceUrl)
+                    episodes = runCatching { api.detail(hit.vodId, src).episodes }
+                        .getOrElse {
+                            runCatching { api.localDetail(hit.vodId, src).episodes }
+                                .getOrDefault(emptyList())
+                        }
+                }
+            } catch (e: Exception) {
+                errMsg = e.message ?: "网络错误"
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (episodes.isEmpty()) {
+                    showFatalMessage(
+                        if (errMsg.isNotEmpty()) "加载片源失败：$errMsg\n按返回键重试"
+                        else "没找到「$title」的片源\n按返回键换一个",
+                    )
+                } else {
+                    seriesTitle = hitName
+                    if (hitPic.isNotEmpty()) coverUrl = hitPic
+                    if (urls.size <= 1) {
+                        itemTitles = List(episodes.size) { "第${it + 1}集" }
+                    }
+                    beginPlayback(episodes, 0)
+                }
+            }
+        }.start()
+    }
+
+    /** 还没进到正常播放就失败的提示：停在播放器页面中央，按返回键回首页换一个 */
+    private fun showFatalMessage(msg: String) {
+        hasError = true
+        bufferingSpinner.visibility = View.GONE
+        speedText.visibility = View.GONE
+        bufferingText.text = msg
+        bufferingBox.visibility = View.VISIBLE
+        titleText.visibility = View.VISIBLE
+        titleText.text = seriesTitle.ifEmpty { "正在播放" }
+        titleText.setTextColor(Ui.TEXT)
+    }
+
+    private fun populateActionBar() {
+        if (::actionBar.isInitialized) actionBar.removeAllViews()
+        if (urls.size > 1) {
+            if (isLive) {
+                actionBar.addView(actionButton("上一频道") {
+                    switchLiveChannel(-1)
+                    showActions()
+                })
+                actionBar.addView(actionButton("下一频道") {
+                    switchLiveChannel(1)
+                    showActions()
+                })
+            } else {
+                actionBar.addView(actionButton("选集") { showEpisodePicker() })
+                actionBar.addView(actionButton("上集") {
+                    val target = currentIndex - 1
+                    if (target in urls.indices) switchEpisode(target) else toast("已是第一集")
+                    showActions()
+                })
+                actionBar.addView(actionButton("下集") {
+                    val target = currentIndex + 1
+                    if (target in urls.indices) switchEpisode(target) else toast("已是最后一集")
+                    showActions()
+                })
+            }
+        }
+        if (!isLive) {
+            speedActionBtn = actionButton("倍速 X1.00") { showSpeedMenu() }
+            actionBar.addView(speedActionBtn)
+        }
+        decodeActionBtn = actionButton(decodeLabel()) { showDecodeMenu() }
+        actionBar.addView(decodeActionBtn)
+        aspectActionBtn = actionButton(aspectLabel()) { showAspectMenu() }
+        actionBar.addView(aspectActionBtn)
+        actionBar.addView(actionButton("重播") {
+            player?.seekTo(currentIndex, 0L)
+            player?.play()
+            showActions()
+        })
+        actionBar.addView(actionButton("刷新") {
+            player?.let {
+                it.seekTo(currentIndex, it.currentPosition)
+                it.prepare()
+            }
+            toast("已重新加载")
+            showActions()
+        })
+    }
+
+    private fun setupPlayerAndPlay() {
+        if (player != null) return
+        bufferingText.text = "缓冲中…"
+        bufferingSpinner.visibility = View.VISIBLE
+        bufferingBox.visibility = View.VISIBLE
         // 直播和点播的缓冲目标不能共用一套。点播 20s/60s 是「多缓一点更稳」，
         // 但芒果这类直播 HLS 的窗口只有 3 个分片（6 秒一段 ≈ 18 秒）：
         // 缓冲目标比整个窗口还大，播放器永远追不上，还得被窗口一路推着走。
@@ -508,11 +847,17 @@ class PlayerActivity : Activity() {
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                         currentIndex = exo.currentMediaItemIndex
                         hasError = false
+                        // 换集后重新计时：新的一集也该在开场两分钟后有一次互动
+                        quizPlayedMs = 0L
+                        quizLastPos = -1L
+                        quizTargetMs = QUIZ_FIRST_MS
+                        if (quizShowing) dismissQuiz(false)
                         baseText = labelFor(currentIndex)
                         if (!hasError) {
                             titleText.text = baseText
                             titleText.setTextColor(Ui.TEXT)
                         }
+                        bufferingText.text = "缓冲中…"
                         bufferingBox.visibility = View.VISIBLE
                         updateChrome()
                         // 切集时把片名闪一下：不然自动连播时用户不知道放到第几集了
@@ -526,9 +871,11 @@ class PlayerActivity : Activity() {
                         if (playbackState == Player.STATE_READY) liveRetry = 0
                         val buffering = playbackState == Player.STATE_BUFFERING
                         bufferingBox.visibility = if (buffering) View.VISIBLE else View.GONE
-                        speedText.visibility = if (buffering) View.VISIBLE else View.GONE
+                        speedText.visibility = View.GONE
                         handler.removeCallbacks(speedTick)
                         if (buffering) {
+                            bufferingText.text = "缓冲中…"
+                            bufferingSpinner.visibility = View.VISIBLE
                             handler.post(speedTick)
                         }
                         if (playbackState == Player.STATE_ENDED) {
@@ -545,7 +892,7 @@ class PlayerActivity : Activity() {
                         // 缓冲时 isPlaying 同样会变 false：那种时刻只要中央的转圈 + 网速，
                         // 不要把进度条和标题也拉起来。只有用户主动暂停才展示控制条。
                         val pausedByUser = player?.playWhenReady == false
-                        if (!isPlaying && pausedByUser) showProgress()
+                        if (!isPlaying && pausedByUser && !quizShowing) showProgress()
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
@@ -558,13 +905,17 @@ class PlayerActivity : Activity() {
                         // 用户看到的就是「一直在重连、就是连不上」。所以必须先 seekToDefaultPosition()
                         // 把位置挪到直播边缘，换个分片重来。
                         if (isLive && !error.errorCodeName.contains("DECODER", true)) {
-                            if (liveRetry >= 8) {
+                            // 404 是「这条线路已经没了」，重试多少次都一样。原来要重试 8 次，
+                            // 用户对着黑屏等 35 秒才看到提示；这里直接快速失败。
+                            val deadLine = isHttp404(error)
+                            val maxRetry = if (deadLine) 0 else 3
+                            if (liveRetry >= maxRetry) {
                                 showPlaybackError(error)
                                 return
                             }
                             liveRetry++
                             // 前两次几乎无感（用户顶多看到一下缓冲圈），从第三次起才提示
-                            if (liveRetry >= 3) toast("直播不稳，正在重连（$liveRetry/8）…")
+                            if (liveRetry >= 2) toast("直播不稳，正在重连（$liveRetry/$maxRetry）…")
                             val delay = if (liveRetry == 1) 250L else (600L * liveRetry).coerceAtMost(4_000L)
                             handler.postDelayed({
                                 val p = player ?: return@postDelayed
@@ -579,6 +930,20 @@ class PlayerActivity : Activity() {
                         showPlaybackError(error)
                     }
 
+                    /** ExoPlayer 把 HTTP 状态码包在 cause 链里，这里往下找 404 */
+                    private fun isHttp404(error: Throwable): Boolean {
+                        var c: Throwable? = error
+                        var guard = 0
+                        while (c != null && guard < 8) {
+                            if (c is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException &&
+                                c.responseCode == 404
+                            ) return true
+                            c = c.cause
+                            guard++
+                        }
+                        return false
+                    }
+
                     /** 直播重连次数用尽（或点播出错）：把错误摆到画面上 */
                     private fun showPlaybackError(error: PlaybackException) {
                         val msg = when {
@@ -586,7 +951,7 @@ class PlayerActivity : Activity() {
                                 "解码失败：这个片源可能是 H.265 / 不支持的编码"
                             // 直播重试 8 次都连不上，基本就是台挂了/被地区限制，别甩错误码给用户。
                             // 带上频道名，用户才知道是哪个台的问题，切走了也认得回来
-                            isLive -> "${nameOf(currentIndex)} 连不上 · 按左右键换台"
+                            isLive -> "${nameOf(currentIndex)} 线路不可用 · 左右键换台 / 返回选台"
                             else -> "播放失败：${error.errorCodeName}"
                         }
                         hasError = true
@@ -620,6 +985,12 @@ class PlayerActivity : Activity() {
         if (!isLive && kotlin.math.abs(prefs.playbackSpeed - 1f) > 0.01f) {
             toast("当前倍速 ${speedLabel(prefs.playbackSpeed)}（在上键菜单里可改回 X1.00）")
         }
+        // 已经看满今天的额度还点进来：不拦着（拦了孩子只会反复点），只轻声提一句
+        if (prefs.dailyLimitMinutes > 0 &&
+            prefs.todayWatchMs() >= prefs.dailyLimitMinutes * 60_000L
+        ) {
+            toast("今天已经看满 ${prefs.dailyLimitMinutes} 分钟啦，看完这集就休息吧")
+        }
         handler.postDelayed(saveTick, SAVE_INTERVAL_MS)
         updatePlayPauseIcon()
         updateChrome()
@@ -629,81 +1000,191 @@ class PlayerActivity : Activity() {
     /* ------------------------------------------------------------ 选集面板 */
 
     /**
-     * 选集网格。原先只能靠「上集 / 下集」一个个跳，40 集的剧想直接看第 30 集
-     * 要按 29 次遥控器。这里给一个可 D-pad 浏览的网格，OK 直接跳转、返回关闭。
+     * 选集面板（参考爱奇艺 / 腾讯视频 TV 端的右侧抽屉）：
+     *   · 固定在屏幕右侧，不盖中间画面，也不加全屏黑幕
+     *   · 顶部：标题 + 剧名 + 「共 N 集」胶囊
+     *   · 超过 30 集自动分段（1-30 / 31-60 …），分段胶囊横向切换
+     *   · 剧集卡片：两位数大编号 + 正在播放的集带 ▶ 播放中 标记和珊瑚色描边
+     *   · 遥控器焦点：亮黄实心 + 白描边 + 轻微放大，和整机糖果色风格一致
      */
     private fun buildPicker(root: FrameLayout) {
         pickerOverlay = FrameLayout(this).apply {
-            setBackgroundColor(0xCC000000.toInt())
+            // 不加全屏遮罩：遮罩会把画面压暗、挡在中间，选集时看不到演到哪了
+            setBackgroundColor(Color.TRANSPARENT)
             visibility = View.GONE
+            isClickable = false
+            isFocusable = false
         }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), dp(20), dp(28), dp(20))
-            background = Ui.bg(this@PlayerActivity, Ui.BG, Ui.R_CARD, 0, 1, Ui.STROKE)
+            setPadding(dp(22), dp(20), dp(22), dp(16))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xF22C2173.toInt(), 0xF51B1250.toInt()),
+            ).apply {
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(1), 0x99FFFFFF.toInt())
+            }
+            elevation = dp(18).toFloat()
+            isFocusable = false
+        }
+        pickerPanel = panel
+
+        /* ---------------- 顶部：选集 + 剧名 + 集数胶囊 ---------------- */
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
         pickerTitle = TextView(this).apply {
-            setTextSize(17f)
+            setText("选集")
+            setTextSize(22f)
             setTextColor(Ui.TEXT)
-            setPadding(0, 0, 0, dp(14))
+            setTypeface(typeface, Typeface.BOLD)
         }
-        panel.addView(pickerTitle)
+        titleCol.addView(pickerTitle)
+        pickerSubtitle = TextView(this).apply {
+            setTextSize(12f)
+            setTextColor(Ui.TEXT_DIM)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(3), 0, 0)
+        }
+        titleCol.addView(pickerSubtitle)
+        header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        pickerCountBadge = TextView(this).apply {
+            setTextSize(12f)
+            setTextColor(Ui.ACCENT)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = Ui.bg(this@PlayerActivity, 0x33FFC93C, 14)
+        }
+        header.addView(pickerCountBadge)
+        panel.addView(header)
 
+        /* ---------------- 分段胶囊（集数多时才出现） ---------------- */
+        pickerGroupBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        pickerGroupScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            visibility = View.GONE
+            addView(pickerGroupBar)
+        }
+        panel.addView(
+            pickerGroupScroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(14) },
+        )
+
+        /* ---------------- 剧集卡片网格 ---------------- */
         pickerGrid = GridView(this).apply {
-            numColumns = 8
-            horizontalSpacing = dp(6)
-            verticalSpacing = dp(6)
+            numColumns = 5
+            horizontalSpacing = dp(10)
+            verticalSpacing = dp(10)
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
             isFocusable = true
             isFocusableInTouchMode = true
-            // 选中格：淡蓝填充 + 2dp 描边，和主界面列表同一套
-            setSelector(Ui.bg(this@PlayerActivity, 0x1A38BDF8, Ui.R_BTN, 0, 2, Ui.ACCENT))
-            adapter = object : BaseAdapter() {
-                override fun getCount() = urls.size
-                override fun getItem(position: Int): Any = position
-                override fun getItemId(position: Int) = position.toLong()
-                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                    val tv = (convertView as? TextView)
-                        ?: TextView(this@PlayerActivity).apply {
-                            gravity = Gravity.CENTER
-                            setTextSize(15f)
-                            layoutParams = android.widget.AbsListView.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT, dp(40),
-                            )
-                        }
-                    tv.text = "${position + 1}"
-                    // 正在播放的这一集常亮，方便一眼看到自己在哪
-                    tv.setTextColor(
-                        if (position == currentIndex) Ui.ACCENT else Ui.TEXT_DIM,
-                    )
-                    return tv
-                }
-            }
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(2), dp(6), dp(2), dp(4))
+            // 格子焦点样式自己画，不要系统默认的矩形框
+            setSelector(ColorDrawable(Color.TRANSPARENT))
+            adapter = pickerAdapter()
         }
         pickerGrid.setOnItemClickListener { _, _, position, _ ->
-            if (position != currentIndex) {
-                player?.seekTo(position, 0L)
-                player?.play()
+            val index = pickerRangeStart + position
+            if (index != currentIndex) {
+                switchEpisode(index)
             }
             hideEpisodePicker()
+        }
+        pickerGrid.setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?, view: View?, position: Int, id: Long,
+            ) {
+                val old = pickerSelectedCell
+                if (old != null && old !== view) {
+                    val oldIdx = old.tag as? Int
+                    if (oldIdx != null) styleEpisodeCell(old, oldIdx, false)
+                }
+                pickerSelectedCell = view
+                if (view != null) {
+                    val idx = view.tag as? Int ?: (pickerRangeStart + position)
+                    styleEpisodeCell(view, idx, pickerGrid.hasFocus())
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {
+                val old = pickerSelectedCell
+                if (old != null) {
+                    val oldIdx = old.tag as? Int
+                    if (oldIdx != null) styleEpisodeCell(old, oldIdx, false)
+                }
+                pickerSelectedCell = null
+            }
+        })
+        pickerGrid.setOnFocusChangeListener { _, hasFocus ->
+            val cell = pickerSelectedCell
+            if (cell != null) {
+                val idx = cell.tag as? Int
+                if (idx != null) styleEpisodeCell(cell, idx, hasFocus)
+            }
+        }
+        pickerGrid.setOnKeyListener { _, code, ev ->
+            if (code == KeyEvent.KEYCODE_DPAD_UP && ev.action == KeyEvent.ACTION_DOWN &&
+                pickerGroupCount() > 1
+            ) {
+                val pos = pickerGrid.selectedItemPosition
+                if (pos == AdapterView.INVALID_POSITION || pos < pickerGrid.numColumns) {
+                    // 第一排再往上 = 切到分段胶囊
+                    val chip = pickerGroupBar.getChildAt(pickerGroup)
+                    if (chip != null) {
+                        chip.requestFocus()
+                        return@setOnKeyListener true
+                    }
+                }
+            }
+            false
         }
         panel.addView(
             pickerGrid,
             LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(40) * 3 + dp(12),
-            ),
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(62),
+            ).apply { topMargin = dp(6) },
         )
 
+        /* ---------------- 底部按键提示 ---------------- */
+        pickerHint = TextView(this).apply {
+            setText("方向键 选择  ·  OK 确认  ·  返回 关闭")
+            setTextSize(11f)
+            setTextColor(Ui.TEXT_FAINT)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, 0)
+        }
+        panel.addView(pickerHint)
+
+        // 紧贴右侧：只占右边一列，屏幕中间和左侧画面完全露出来
+        // 面板高度跟着实际集数走（WRAP_CONTENT），集数少时不再拖着一大片空底
         pickerOverlay.addView(
             panel,
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
+                dp(400),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL,
             ).apply {
-                leftMargin = dp(120)
-                rightMargin = dp(120)
+                topMargin = dp(26)
+                bottomMargin = dp(94)
+                rightMargin = dp(22)
             },
         )
         root.addView(
@@ -715,25 +1196,220 @@ class PlayerActivity : Activity() {
         )
     }
 
+    private fun pickerGroupCount(): Int =
+        ((urls.size + pickerPageSize - 1) / pickerPageSize).coerceAtLeast(1)
+
+    private fun pickerAdapter(): BaseAdapter = object : BaseAdapter() {
+        override fun getCount(): Int = (pickerRangeEnd - pickerRangeStart).coerceAtLeast(0)
+        override fun getItem(position: Int): Any = pickerRangeStart + position
+        override fun getItemId(position: Int): Long = (pickerRangeStart + position).toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+            makeEpisodeCell(pickerRangeStart + position)
+    }
+
+    /** 一张剧集卡片：两位数大编号（01、02…），正在播放的那一集下方带「▶ 播放中」 */
+    private fun makeEpisodeCell(index: Int): View {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = android.widget.AbsListView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(62),
+            )
+            isFocusable = false
+            isClickable = false
+            tag = index
+        }
+        val num = TextView(this).apply {
+            setText(String.format(java.util.Locale.US, "%02d", index + 1))
+            setTextSize(19f)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        }
+        val status = TextView(this).apply {
+            setTextSize(9.5f)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(0, dp(3), 0, 0)
+        }
+        cell.addView(num)
+        cell.addView(status)
+        styleEpisodeCell(cell, index, false)
+        return cell
+    }
+
+    /** 正常 / 正在播放 / 遥控器焦点 三种状态共用一套画法，避免样式散落在各处 */
+    private fun styleEpisodeCell(cell: View, index: Int, focused: Boolean) {
+        val group = cell as? ViewGroup ?: return
+        val num = group.getChildAt(0) as? TextView ?: return
+        val status = group.getChildAt(1) as? TextView ?: return
+        val isCurrent = index == currentIndex
+        val bgColor: Int
+        val strokeColor: Int
+        if (focused) {
+            bgColor = Ui.ACCENT
+            strokeColor = Color.WHITE
+            num.setTextColor(Ui.ON_ACCENT)
+            status.setTextColor(Ui.ON_ACCENT)
+        } else if (isCurrent) {
+            bgColor = 0xFF3B2D91.toInt()
+            strokeColor = Ui.CORAL
+            num.setTextColor(Ui.ACCENT)
+            status.setTextColor(Ui.CORAL)
+        } else {
+            bgColor = 0xFF2B2073.toInt()
+            strokeColor = Ui.STROKE
+            num.setTextColor(Ui.TEXT)
+            status.setTextColor(Ui.TEXT_DIM)
+        }
+        status.text = if (isCurrent) "▶ 播放中" else ""
+        status.visibility = if (isCurrent) View.VISIBLE else View.INVISIBLE
+        cell.background = GradientDrawable().apply {
+            setColor(bgColor)
+            cornerRadius = dp(14).toFloat()
+            setStroke(dp(if (focused) 2 else 1), strokeColor)
+        }
+        cell.scaleX = if (focused) 1.06f else 1f
+        cell.scaleY = if (focused) 1.06f else 1f
+    }
+
+    /** 分段胶囊：1-30 / 31-60 …，选中是亮黄实心，焦点是描边 + 放大 */
+    private fun refreshPickerGroupChips() {
+        pickerGroupBar.removeAllViews()
+        val groupCount = pickerGroupCount()
+        for (g in 0 until groupCount) {
+            val start = g * pickerPageSize + 1
+            val end = minOf(urls.size, (g + 1) * pickerPageSize)
+            val chip = TextView(this).apply {
+                text = "$start-$end"
+                setTextSize(13f)
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(16), 0, dp(16), 0)
+                isFocusable = true
+                isFocusableInTouchMode = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(34),
+                ).apply { rightMargin = dp(8) }
+            }
+            fun paintChip(focused: Boolean) {
+                val selected = g == pickerGroup
+                val bgColor = when {
+                    selected -> Ui.ACCENT
+                    focused -> Ui.SURFACE_HI
+                    else -> 0xFF2B2073.toInt()
+                }
+                val fgColor = when {
+                    selected -> Ui.ON_ACCENT
+                    focused -> Ui.ACCENT
+                    else -> Ui.TEXT_DIM
+                }
+                chip.setTextColor(fgColor)
+                chip.background = GradientDrawable().apply {
+                    setColor(bgColor)
+                    cornerRadius = dp(17).toFloat()
+                    setStroke(
+                        dp(if (focused) 2 else 1),
+                        if (selected || focused) Ui.ACCENT else Ui.STROKE,
+                    )
+                }
+                chip.scaleX = if (focused) 1.05f else 1f
+                chip.scaleY = if (focused) 1.05f else 1f
+            }
+            paintChip(false)
+            chip.setOnFocusChangeListener { _, hasFocus -> paintChip(hasFocus) }
+            chip.setOnClickListener { selectPickerGroup(g, true) }
+            chip.setOnKeyListener { _, code, ev ->
+                if (code == KeyEvent.KEYCODE_DPAD_DOWN && ev.action == KeyEvent.ACTION_DOWN) {
+                    focusPickerGrid()
+                    true
+                } else {
+                    false
+                }
+            }
+            pickerGroupBar.addView(chip)
+        }
+    }
+
+    private fun highlightPickerSelection(rel: Int) {
+        if (!pickerGrid.hasFocus()) return
+        val child = pickerGrid.getChildAt(rel - pickerGrid.firstVisiblePosition)
+        if (child != null) {
+            pickerSelectedCell = child
+            styleEpisodeCell(child, pickerRangeStart + rel, true)
+        }
+    }
+
+    private fun focusPickerGrid() {
+        pickerGrid.requestFocus()
+        if (pickerGrid.selectedItemPosition == AdapterView.INVALID_POSITION &&
+            pickerGrid.count > 0
+        ) {
+            pickerGrid.setSelection(0)
+        }
+    }
+
+    private fun updatePickerGridHeight() {
+        val count = (pickerRangeEnd - pickerRangeStart).coerceAtLeast(0)
+        // 最多露 4 行（20 集），再多就在网格里滚动；集数少时面板自动收窄，不空一大块底
+        val rows = minOf(((count + 4) / 5).coerceAtLeast(1), 4)
+        val lp = pickerGrid.layoutParams as? LinearLayout.LayoutParams ?: return
+        lp.height = rows * dp(62) + (rows - 1) * dp(10) + dp(10)
+        pickerGrid.layoutParams = lp
+    }
+
+    private fun selectPickerGroup(group: Int, focusGrid: Boolean) {
+        pickerGroup = group.coerceIn(0, pickerGroupCount() - 1)
+        pickerRangeStart = pickerGroup * pickerPageSize
+        pickerRangeEnd = minOf(urls.size, pickerRangeStart + pickerPageSize)
+        pickerSelectedCell = null
+        refreshPickerGroupChips()
+        updatePickerGridHeight()
+        (pickerGrid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+        val rel = if (currentIndex in pickerRangeStart until pickerRangeEnd) {
+            currentIndex - pickerRangeStart
+        } else 0
+        pickerGrid.post {
+            pickerGrid.setSelection(rel)
+            if (focusGrid) pickerGrid.requestFocus()
+            pickerGrid.postDelayed({
+                if (focusGrid && pickerGrid.hasFocus()) highlightPickerSelection(rel)
+            }, 60)
+        }
+    }
+
     private fun showEpisodePicker() {
         if (urls.size <= 1) return
         setActionBarVisible(false)
-        pickerTitle.text = "${seriesTitle.ifEmpty { "选集" }}  ·  共 ${urls.size} 集  ·  返回键关闭"
-        // 高度跟着集数走：3 集就是一行，200 集就滚动，别让空面板占满屏幕
-        val rows = ((urls.size + 7) / 8).coerceIn(1, 5)
-        pickerGrid.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, rows * dp(46),
-        )
+        pickerTitle.text = "选集"
+        val st = seriesTitle.trim()
+        pickerSubtitle.text = st.ifEmpty { "选择要看的集数" }
+        pickerCountBadge.text = "共 ${urls.size} 集"
+        pickerGroupScroll.visibility = if (pickerGroupCount() > 1) View.VISIBLE else View.GONE
+        pickerGroup = (currentIndex / pickerPageSize).coerceIn(0, pickerGroupCount() - 1)
+        pickerRangeStart = pickerGroup * pickerPageSize
+        pickerRangeEnd = minOf(urls.size, pickerRangeStart + pickerPageSize)
+        pickerSelectedCell = null
+        refreshPickerGroupChips()
+        updatePickerGridHeight()
+        (pickerGrid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+        pickerOverlay.alpha = 0f
         pickerOverlay.visibility = View.VISIBLE
+        pickerOverlay.animate().alpha(1f).setDuration(160).start()
         pickerVisible = true
-        progressRow.visibility = View.VISIBLE
+        progressRow.visibility = View.GONE
         handler.removeCallbacks(hideUi)
-        pickerGrid.setSelection(currentIndex)
-        pickerGrid.requestFocus()
+        val rel = (currentIndex - pickerRangeStart).coerceAtLeast(0)
+        pickerGrid.post {
+            pickerGrid.setSelection(rel)
+            pickerGrid.requestFocus()
+            pickerGrid.postDelayed({ highlightPickerSelection(rel) }, 60)
+        }
         updateChrome()
     }
 
     private fun hideEpisodePicker() {
+        pickerOverlay.animate().cancel()
         pickerOverlay.visibility = View.GONE
         pickerVisible = false
         showProgress()
@@ -750,11 +1426,18 @@ class PlayerActivity : Activity() {
     /** 片名可见性：出错 / 暂停 / 控制条或操作栏显示中 / 切集后的 3 秒 */
     private fun updateChrome() {
         if (!::titleText.isInitialized) return
+        // 互动卡片盖住画面时，底部进度条和片名都不该露在卡片外面
+        if (quizShowing) {
+            titleText.visibility = View.GONE
+            if (::speedBadge.isInitialized) speedBadge.visibility = View.GONE
+            return
+        }
         val p = player
         val paused = p != null && !p.playWhenReady && p.playbackState != Player.STATE_IDLE
-        val chromeVisible = (::progressRow.isInitialized && progressRow.visibility == View.VISIBLE) ||
-            isActionBarVisible() || pickerVisible || titleHold > 0
-        titleText.visibility = if (hasError || paused || chromeVisible) View.VISIBLE else View.GONE
+        val cardVisible = ::progressRow.isInitialized && progressRow.visibility == View.VISIBLE
+        val chromeVisible = cardVisible || isActionBarVisible() || pickerVisible || titleHold > 0
+        // 底部卡片已经自带片名，显示卡片时不再重复顶上那枚片名胶囊
+        titleText.visibility = if (hasError || ((paused || chromeVisible) && !cardVisible)) View.VISIBLE else View.GONE
         updateSpeedBadge()
     }
 
@@ -762,7 +1445,7 @@ class PlayerActivity : Activity() {
     private fun flashTitle() {
         if (!::titleText.isInitialized) return
         titleHold = TITLE_HOLD_MS
-        titleText.visibility = View.VISIBLE
+        updateChrome()
         handler.removeCallbacks(hideTitle)
         handler.postDelayed(hideTitle, TITLE_HOLD_MS)
     }
@@ -782,11 +1465,21 @@ class PlayerActivity : Activity() {
 
     private fun updateProgress() {
         val p = player ?: return
+        if (::progressTitle.isInitialized) progressTitle.text = progressCardTitle()
+        if (::progressSub.isInitialized) {
+            if (isLive) {
+                progressSub.text = "直播"
+            } else if (p.duration > 0) {
+                val bufPct = (p.bufferedPosition.coerceAtMost(p.duration) * 100 / p.duration)
+                    .toInt().coerceIn(0, 100)
+                progressSub.text = "${videoResLabel()} · 已缓冲 $bufPct%"
+            } else {
+                progressSub.text = "${videoResLabel()} · 正在缓冲"
+            }
+        }
         if (isLive) {
-            // 直播没有可跳转的时间轴：不画进度条，时间位改成「直播」。
-            // 之前这里显示的是 m3u8 滑动窗口的长度（0:00/0:09），看着像能拖
+            // 直播没有可跳转的时间轴：不画进度条，副标题显示「直播」。
             seekBar.visibility = View.GONE
-            timeText.text = "直播"
             updatePlayPauseIcon()
             return
         }
@@ -798,37 +1491,321 @@ class PlayerActivity : Activity() {
             seekBar.progress = (pos * 1000 / dur).toInt().coerceIn(0, 1000)
             // 已缓冲部分画在已播放之后（secondaryProgress）
             seekBar.secondaryProgress = (p.bufferedPosition * 1000 / dur).toInt().coerceIn(0, 1000)
-            timeText.text = formatTime(pos) + " / " + formatTime(dur)
+            seekBar.currentText = formatTime(pos)
+            seekBar.totalText = formatTime(dur)
         } else {
             seekBar.progress = 0
             seekBar.secondaryProgress = 0
-            timeText.text = formatTime(pos) + " / --:--"
+            seekBar.currentText = formatTime(pos)
+            seekBar.totalText = "--:--"
         }
+        seekBar.running = p.isPlaying
         updatePlayPauseIcon()
+    }
+
+    /** 卡片顶部片名：优先「剧名 · 第 N 集」，已有集数样式就不重复拼 */
+    private fun progressCardTitle(): String {
+        if (isLive) {
+            return nameOf(currentIndex).ifBlank { seriesTitle.ifEmpty { "正在播放" } }
+        }
+        val base = seriesTitle.trim().ifEmpty { labelFor(currentIndex) }
+        if (urls.size > 1 && !Regex("第.{1,4}集").containsMatchIn(base)) {
+            return "$base · 第 ${currentIndex + 1} 集"
+        }
+        return base
+    }
+
+    /** 从当前视频轨道猜一个清晰度标签：1080P / 720P / 480P / 高清 */
+    private fun videoResLabel(): String {
+        val tracks = player?.currentTracks ?: return "高清"
+        for (group in tracks.groups) {
+            if (group.type != androidx.media3.common.C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until group.length) {
+                val h = group.getTrackFormat(i).height
+                if (h >= 1000) return "1080P"
+                if (h >= 700) return "720P"
+                if (h >= 480) return "480P"
+                if (h > 0) return "${h}P"
+            }
+        }
+        return "高清"
+    }
+
+    /**
+     * 自绘进度面板主体：
+     *   · 珊瑚红→橙→亮黄渐变播放条 + 柔和外发光，灰色已缓冲段，深灰未播轨道
+     *   · 轨道上的小节点圆点、白色发光大圆点
+     *   · 圆点上方显示百分比气泡 + 按「加一」头像设计的奔跑小人（两帧轮播）
+     *   · 下方左右分别是当前时间与总时长
+     */
+    private inner class SeekView(context: android.content.Context) : View(context) {
+        var max = 1000
+        var progress = 0
+            set(v) { field = v; invalidate() }
+        var secondaryProgress = 0
+            set(v) { field = v; invalidate() }
+        var currentText = "00:00"
+        var totalText = "--:--"
+        var running = false
+
+        private val density = resources.displayMetrics.density
+        private fun d(v: Float) = v * density
+        private val scaled = resources.displayMetrics.scaledDensity
+        private val runnerA = android.graphics.BitmapFactory.decodeResource(resources, R.drawable.runner_a)
+        private val runnerB = android.graphics.BitmapFactory.decodeResource(resources, R.drawable.runner_b)
+        private var phase = 0f
+        private var grad: android.graphics.LinearGradient? = null
+
+        private val trackPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xCC444250.toInt()
+            setShadowLayer(d(4f), 0f, d(1.5f), 0x99000000.toInt())
+        }
+        private val bufferPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xE09F9EAC.toInt()
+        }
+        private val playedPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            setShadowLayer(d(7f), 0f, 0f, 0x99FF7659.toInt())
+        }
+        private val tickPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x99000000.toInt()
+        }
+        private val thumbHaloPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x26FFFFFF
+            setShadowLayer(d(10f), 0f, 0f, 0x99FFFFFF.toInt())
+        }
+        private val thumbPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            setShadowLayer(d(4f), 0f, d(1f), 0x66000000.toInt())
+        }
+        private val bubblePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xCC25232F.toInt()
+            setShadowLayer(d(5f), 0f, d(2f), 0x66000000.toInt())
+        }
+        private val bubbleTextPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 10.5f * scaled
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+        private val timeCurrentPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 13f * scaled
+            typeface = Typeface.DEFAULT_BOLD
+            setShadowLayer(d(4f), 0f, d(1.5f), 0xCC000000.toInt())
+        }
+        private val timeTotalPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xE6FFFFFF.toInt()
+            textSize = 13f * scaled
+            textAlign = android.graphics.Paint.Align.RIGHT
+            setShadowLayer(d(4f), 0f, d(1.5f), 0xCC000000.toInt())
+        }
+        private val timeCurrentStroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xD9000000.toInt()
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = d(2.2f)
+            strokeJoin = android.graphics.Paint.Join.ROUND
+            textSize = 13f * scaled
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        private val timeTotalStroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xD9000000.toInt()
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = d(2.2f)
+            strokeJoin = android.graphics.Paint.Join.ROUND
+            textSize = 13f * scaled
+            textAlign = android.graphics.Paint.Align.RIGHT
+        }
+        private val rect = android.graphics.RectF()
+        private val dstRect = android.graphics.RectF()
+
+        private val frameHandler = Handler(Looper.getMainLooper())
+        private val frameTick = object : Runnable {
+            override fun run() {
+                if (running && isShown && visibility == View.VISIBLE) {
+                    phase += 0.36f
+                    if (phase > 62.8f) phase -= 62.8f
+                    invalidate()
+                }
+                frameHandler.postDelayed(this, 45)
+            }
+        }
+
+        init {
+            // 发光需要软件层，控件本身不大，开销可接受
+            setLayerType(LAYER_TYPE_SOFTWARE, null)
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            frameHandler.removeCallbacks(frameTick)
+            frameHandler.post(frameTick)
+        }
+
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            frameHandler.removeCallbacks(frameTick)
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w > 0) {
+                grad = android.graphics.LinearGradient(
+                    0f, 0f, w.toFloat(), 0f,
+                    intArrayOf(0xFFFF5F62.toInt(), 0xFFFF9B4A.toInt(), 0xFFFFD766.toInt()),
+                    floatArrayOf(0f, 0.55f, 1f),
+                    android.graphics.Shader.TileMode.CLAMP,
+                )
+            }
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val w = width.toFloat()
+            if (w <= 0f || max <= 0) return
+            val inset = d(17f)
+            val l = inset
+            val r = w - inset
+            val span = (r - l).coerceAtLeast(1f)
+            val cy = d(65f)
+            val th = d(9f)
+            val top = cy - th / 2f
+            val bottom = cy + th / 2f
+            val tr = th / 2f
+
+            // 轨道底层
+            rect.set(l, top, r, bottom)
+            canvas.drawRoundRect(rect, tr, tr, trackPaint)
+
+            // 已缓冲段
+            val fracB = (secondaryProgress.toFloat() / max).coerceIn(0f, 1f)
+            if (fracB > 0f) {
+                val bw = (span * fracB).coerceAtLeast(th).coerceAtMost(span)
+                rect.set(l, top, l + bw, bottom)
+                canvas.drawRoundRect(rect, tr, tr, bufferPaint)
+            }
+
+            // 已播放渐变段（带外发光）
+            val fracP = (progress.toFloat() / max).coerceIn(0f, 1f)
+            if (fracP > 0f) {
+                val pw = (span * fracP).coerceAtLeast(th).coerceAtMost(span)
+                playedPaint.shader = grad
+                rect.set(l, top, l + pw, bottom)
+                canvas.drawRoundRect(rect, tr, tr, playedPaint)
+            }
+
+            // 轨道上的小节点圆点
+            val tickR = d(2.2f)
+            for (f in floatArrayOf(0.22f, 0.52f, 0.82f)) {
+                canvas.drawCircle(l + span * f, cy, tickR, tickPaint)
+            }
+
+            // 圆点位置
+            val tx = l + span * fracP
+            val thumbR = d(11f)
+            val thumbTop = cy - thumbR
+
+            // 百分比气泡（在圆点/小人上方）
+            val pct = (fracP * 100f + 0.5f).toInt().coerceIn(0, 100)
+            val pctLabel = "$pct%"
+            val bwPill = bubbleTextPaint.measureText(pctLabel) + d(20f)
+            val bhPill = d(20f)
+            val bx = (tx - bwPill / 2f).coerceIn(d(2f), (w - bwPill - d(2f)).coerceAtLeast(d(2f)))
+            rect.set(bx, 0f, bx + bwPill, bhPill)
+            canvas.drawRoundRect(rect, bhPill / 2f, bhPill / 2f, bubblePaint)
+            val bBase = bhPill / 2f - (bubbleTextPaint.descent() + bubbleTextPaint.ascent()) / 2f
+            canvas.drawText(pctLabel, bx + bwPill / 2f, bBase, bubbleTextPaint)
+
+            // 小人：站在圆点上，跑动时两帧切换 + 轻微弹跳
+            val frame = if (running) {
+                if (((phase / Math.PI).toInt() % 2) == 0) runnerA else runnerB
+            } else runnerA
+            val bounce = if (running) -kotlin.math.abs(kotlin.math.sin(phase)) * d(2.4f) else 0f
+            val rh = d(31f)
+            val rw = rh
+            val rx = (tx - rw / 2f).coerceIn(0f, (w - rw).coerceAtLeast(0f))
+            val rBottom = thumbTop + d(1f) + bounce
+            dstRect.set(rx, rBottom - rh, rx + rw, rBottom)
+            if (frame != null && !frame.isRecycled) {
+                canvas.drawBitmap(frame, null, dstRect, null)
+            }
+
+            // 圆点（柔光晕 + 白色大圆点）
+            canvas.drawCircle(tx, cy, thumbR + d(3.5f), thumbHaloPaint)
+            canvas.drawCircle(tx, cy, thumbR, thumbPaint)
+
+            // 底部时间：当前时间左对齐，总时长右对齐；先描边再填白，亮画面也清楚
+            val baseY = height - d(4f)
+            canvas.drawText(currentText, l, baseY, timeCurrentStroke)
+            canvas.drawText(totalText, r, baseY, timeTotalStroke)
+            canvas.drawText(currentText, l, baseY, timeCurrentPaint)
+            canvas.drawText(totalText, r, baseY, timeTotalPaint)
+        }
+    }
+
+    /** 无底板文字：自行按布局画一遍「深色描边 + 白色填充」，亮色画面上不靠黑底也清晰 */
+    private inner class OutlineTextView(context: android.content.Context) : TextView(context) {
+        private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            strokeJoin = android.graphics.Paint.Join.ROUND
+            color = 0xE6000000.toInt()
+        }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val l = layout ?: return
+            if (l.lineCount <= 0) return
+            val raw = l.text
+            val line = raw.subSequence(l.getLineStart(0), l.getLineEnd(0)).toString()
+            if (line.isEmpty()) return
+            val tp = paint
+            fillPaint.color = currentTextColor
+            fillPaint.textSize = tp.textSize
+            fillPaint.typeface = tp.typeface
+            strokePaint.textSize = tp.textSize
+            strokePaint.typeface = tp.typeface
+            val baseY = l.getLineBaseline(0).toFloat() + paddingTop
+            val x = paddingLeft.toFloat()
+            canvas.drawText(line, x, baseY, strokePaint)
+            canvas.drawText(line, x, baseY, fillPaint)
+        }
     }
 
     /** 用 Canvas 画播放/暂停图标，省掉两张 png */
     private fun drawPauseIcon(paused: Boolean): android.graphics.Bitmap {
-        val size = dp(16)
+        val size = dp(22)
         val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
         val c = android.graphics.Canvas(bmp)
-        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            color = Ui.TEXT
+        val fill = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
             style = android.graphics.Paint.Style.FILL
         }
+        val stroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xCC000000.toInt()
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = dp(2).toFloat()
+            strokeJoin = android.graphics.Paint.Join.ROUND
+        }
         if (paused) {
-            val w = size * 0.20f
+            val w = size * 0.19f
             val gap = size * 0.18f
-            val top = size * 0.10f
-            c.drawRect(size / 2f - gap / 2f - w, top, size / 2f - gap / 2f, size - top, paint)
-            c.drawRect(size / 2f + gap / 2f, top, size / 2f + gap / 2f + w, size - top, paint)
+            val top = size * 0.12f
+            val l1 = size / 2f - gap / 2f - w
+            val r1 = size / 2f - gap / 2f
+            val l2 = size / 2f + gap / 2f
+            val r2 = size / 2f + gap / 2f + w
+            val bot = size - top
+            c.drawRect(l1, top, r1, bot, stroke)
+            c.drawRect(l2, top, r2, bot, stroke)
+            c.drawRect(l1, top, r1, bot, fill)
+            c.drawRect(l2, top, r2, bot, fill)
         } else {
             val path = android.graphics.Path()
-            path.moveTo(size * 0.26f, size * 0.12f)
-            path.lineTo(size * 0.84f, size * 0.5f)
-            path.lineTo(size * 0.26f, size * 0.88f)
+            path.moveTo(size * 0.26f, size * 0.10f)
+            path.lineTo(size * 0.88f, size * 0.5f)
+            path.lineTo(size * 0.26f, size * 0.90f)
             path.close()
-            c.drawPath(path, paint)
+            c.drawPath(path, stroke)
+            c.drawPath(path, fill)
         }
         return bmp
     }
@@ -912,9 +1889,9 @@ class PlayerActivity : Activity() {
         setTextColor(Ui.TEXT)
         setTextSize(14f)
         setPadding(dp(20), dp(11), dp(20), dp(11))
-        // 常态深色胶囊，聚焦 = 亮蓝填充 + 深色文字。
+        // 常态深色胶囊，聚焦 = 亮黄填充 + 深色文字。
         // 视频画面上背景是黑的，反色比细描边更容易在 3 米外看清焦点。
-        val normal = Ui.bg(this@PlayerActivity, 0xFF26344A.toInt(), Ui.R_BTN)
+        val normal = Ui.bg(this@PlayerActivity, Ui.SURFACE_HI, Ui.R_BTN)
         val focused = Ui.bg(this@PlayerActivity, Ui.ACCENT, Ui.R_BTN, 0, 2, Ui.BRIGHT)
         background = normal
         isFocusable = true
@@ -1059,7 +2036,11 @@ class PlayerActivity : Activity() {
      */
     private fun liveItem(url: String): MediaItem {
         val builder = MediaItem.Builder().setUri(url)
-        if (isLive) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
+        val lower = url.lowercase()
+        // 服务端 /api/m3u8?url=... 代理地址路径里没有 .m3u8 后缀，ExoPlayer 会误判成普通文件；
+        // 统一按内容识别：只要 URL 命中 m3u8 特征（含代理接口）或本身就是 m3u8 直链，就显式声明 HLS。
+        val hls = isLive || lower.contains(".m3u8") || lower.contains("/api/m3u8?") || lower.contains("/m3u8?")
+        if (hls) builder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
         return builder.build()
     }
 
@@ -1103,6 +2084,18 @@ class PlayerActivity : Activity() {
         showProgress()
     }
 
+    /** 历史标题：剧名 + 当前集数；单集影片只存片名 */
+    private fun buildHistoryTitle(): String {
+        val base = seriesTitle.ifBlank { labelFor(currentIndex) }
+        if (isLive || urls.size <= 1) return base
+        // itemTitles 可能是「第1集」，也可能自带「· 2/14」；统一成简洁的「第N集」
+        return if (Regex("第.{1,4}集").containsMatchIn(base)) {
+            base
+        } else {
+            "$base · 第${currentIndex + 1}集"
+        }
+    }
+
     private fun persistProgress() {
         // 直播不记进度/历史：位置对直播没有意义，还会让下次进来续播
         if (isLive) return
@@ -1114,7 +2107,9 @@ class PlayerActivity : Activity() {
             if (p.currentPosition > 5_000L) {
                 prefs.upsertHistory(
                     HistoryEntry(
-                        title = labelFor(currentIndex),
+                        // 历史标题要存「剧名 · 第N集」，不能只存「第2集 · 2/14」：
+                        // 否则首页大图会变成「第2集 · 2/14」，家长根本不知道是哪部动画。
+                        title = buildHistoryTitle(),
                         playUrl = url,
                         positionMs = p.currentPosition,
                         durationMs = p.duration.coerceAtLeast(0L),
@@ -1151,7 +2146,20 @@ class PlayerActivity : Activity() {
             )
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 播放器和主界面共用同一套按键音，进播放页手感不断档
+        UiSound.onKey(event)
+        // 互动问答期间返回键 = 提前结束互动，接着看
+        if (quizShowing && event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_DOWN) dismissQuiz(true)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // 互动卡片盖在画面上时，遥控器其它键一律不响应，避免误触暂停/快进
+        if (quizShowing) return true
         // 选集面板打开时：返回键收起，其余（方向键 / OK）全部交给网格
         if (pickerVisible) {
             if (event.action == KeyEvent.ACTION_DOWN &&
@@ -1251,8 +2259,373 @@ class PlayerActivity : Activity() {
         }
     }
 
+    /* ---------------------------------------------------------- 看动画互动问答 */
+
+    /**
+     * 只累计「真正在播」的毫秒数：暂停、缓冲、拖动进度条造成的跳变都不算。
+     * 这样一集 13 分钟，第一次互动稳定落在看满 2 分钟时，而不是按片长位置硬触发。
+     */
+    private fun trackQuiz() {
+        val p = player ?: return
+        if (isLive || quizShowing || !prefs.quizEnabled) {
+            quizLastPos = if (p.isPlaying) p.currentPosition else -1L
+            return
+        }
+        val pos = p.currentPosition
+        val last = quizLastPos
+        quizLastPos = pos
+        if (!p.isPlaying) return
+        val delta = pos - last
+        if (delta in 1..1_500L) quizPlayedMs += delta
+        if (quizPlayedMs >= quizTargetMs) showQuiz()
+    }
+
+    private val quizCountdownTick = object : Runnable {
+        override fun run() {
+            if (!quizShowing) return
+            val left = QUIZ_HOLD_MS - (android.os.SystemClock.elapsedRealtime() - quizCountdownStart)
+            quizCountBar?.progress = (left.coerceAtLeast(0L) * 100 / QUIZ_HOLD_MS).toInt()
+            if (left <= 0L) {
+                if (!quizOutroPhase) {
+                    finishQuizStage()
+                } else if (quizOutroAudioDone) {
+                    dismissQuiz(true)
+                } else {
+                    // 结束语还没播完：等音频播完的回调再收尾
+                    handler.postDelayed(this, 100)
+                }
+            } else {
+                handler.postDelayed(this, 100)
+            }
+        }
+    }
+
+    /** 独立于控制条常驻的计时器：控制条 4 秒后自动收起，互动不能跟着停 */
+    private val quizTick = object : Runnable {
+        override fun run() {
+            trackQuiz()
+            handler.postDelayed(this, 500)
+        }
+    }
+
+    /** 暂停播放，弹出「加一，加一，这是几？」 */
+    private fun showQuiz() {
+        val p = player ?: return
+        if (quizShowing || isLive || !prefs.quizEnabled) return
+        quizShowing = true
+        quizWasPlaying = p.isPlaying
+        p.pause()
+        currentFocus?.clearFocus()
+        // 把控制条收干净：互动期间只留卡片，别让进度条从卡片底下露出来
+        progressRow.visibility = View.GONE
+        setActionBarVisible(false)
+        titleText.visibility = View.GONE
+        bufferingBox.visibility = View.GONE
+        quizNumber = (1..9).random()
+        ensureQuizOverlay()
+
+        quizOutroPhase = false
+        quizOutroAudioDone = false
+        quizBubble?.text = "加一，加一，这是几？"
+        quizNumberText?.apply {
+            text = "?"
+            setTextColor(Ui.TEXT_DIM)
+            alpha = 1f
+            scaleX = 1f
+            scaleY = 1f
+            rotationY = 0f
+            cameraDistance = dp(1600).toFloat()
+        }
+        quizFlipCard?.rotationY = 0f
+        quizDots?.removeAllViews()
+        quizCountBar?.progress = 0
+        quizCountBar?.visibility = View.VISIBLE
+        quizHint?.visibility = View.VISIBLE
+
+        val ov = quizOverlay ?: return
+        ov.visibility = View.VISIBLE
+        ov.alpha = 0f
+        ov.animate().alpha(1f).setDuration(200).start()
+        handler.removeCallbacks(quizCountdownTick)
+        playQuizAudio(R.raw.interact_intro) { revealQuizNumber() }
+    }
+
+    /** 童声播完「这是几」之后，才把数字翻出来，孩子有时间先听问题 */
+    private fun revealQuizNumber() {
+        if (!quizShowing) return
+        quizBubble?.text = "这是几呀？"
+        val tv = quizNumberText ?: return
+        val cardView = quizFlipCard ?: tv
+        // 翻牌：整张牌先向外转 90° 变成一条线，再翻回正面露出数字
+        cardView.rotationY = 0f
+        cardView.animate()
+            .rotationY(90f)
+            .setDuration(160)
+            .withEndAction {
+                if (!quizShowing) return@withEndAction
+                tv.text = quizNumber.toString()
+                tv.setTextColor(Ui.SUN)
+                cardView.rotationY = -90f
+                cardView.animate()
+                    .rotationY(0f)
+                    .setDuration(300)
+                    .setInterpolator(OvershootInterpolator(0.8f))
+                    .start()
+                populateDots(quizNumber)
+                UiSound.ok()
+            }
+            .start()
+        // 等牌翻正了再开始数 5 秒，孩子看得到完整的数字
+        handler.postDelayed({
+            if (!quizShowing) return@postDelayed
+            quizCountdownStart = android.os.SystemClock.elapsedRealtime()
+            handler.removeCallbacks(quizCountdownTick)
+            handler.post(quizCountdownTick)
+        }, 500L)
+    }
+
+    /** 数字展示满 5 秒：换成「你答对了吗？我们继续观看！」，这一阶段也完整停留 5 秒再切回动画 */
+    private fun finishQuizStage() {
+        if (!quizShowing || quizOutroPhase) return
+        quizOutroPhase = true
+        quizOutroAudioDone = false
+        handler.removeCallbacks(quizCountdownTick)
+        quizBubble?.text = "你答对了吗？我们继续观看！"
+        quizNumberText?.animate()?.alpha(0.22f)?.setDuration(300)?.start()
+        // 结束语同样给 5 秒倒计时条，不再播完音就立刻切走
+        quizCountdownStart = android.os.SystemClock.elapsedRealtime()
+        quizCountBar?.progress = 100
+        quizCountBar?.visibility = View.VISIBLE
+        quizHint?.visibility = View.GONE
+        handler.post(quizCountdownTick)
+        playQuizAudio(R.raw.interact_outro) {
+            quizOutroAudioDone = true
+            // 音频若超过 5 秒，播完立刻收尾；否则由倒计时走到 0 再收尾
+            val elapsed = android.os.SystemClock.elapsedRealtime() - quizCountdownStart
+            if (elapsed >= QUIZ_HOLD_MS && quizShowing) dismissQuiz(true)
+        }
+    }
+
+    private fun dismissQuiz(resume: Boolean) {
+        if (!quizShowing) return
+        quizShowing = false
+        quizOutroPhase = false
+        quizOutroAudioDone = false
+        handler.removeCallbacks(quizCountdownTick)
+        stopQuizAudio()
+        val ov = quizOverlay
+        if (ov != null && ov.visibility == View.VISIBLE) {
+            ov.animate().alpha(0f).setDuration(160).withEndAction {
+                ov.visibility = View.GONE
+                ov.alpha = 1f
+            }.start()
+        }
+        quizPlayedMs = 0L
+        quizLastPos = -1L
+        quizTargetMs = QUIZ_EVERY_MS
+        if (resume && quizWasPlaying) player?.play()
+        updateChrome()
+    }
+
+    private fun playQuizAudio(resId: Int, onDone: () -> Unit) {
+        stopQuizAudio()
+        val mp = try {
+            MediaPlayer.create(this, resId)
+        } catch (_: Exception) {
+            null
+        }
+        if (mp == null) {
+            // 音频资源万一解不出来也不能把流程卡住：按台词时长往下走
+            handler.postDelayed(onDone, 3_200L)
+            return
+        }
+        quizAudio = mp
+        var finished = false
+        mp.setOnCompletionListener {
+            if (finished) return@setOnCompletionListener
+            finished = true
+            stopQuizAudio()
+            onDone()
+        }
+        mp.setOnErrorListener { _, _, _ ->
+            if (!finished) {
+                finished = true
+                stopQuizAudio()
+                handler.postDelayed(onDone, 300L)
+            }
+            true
+        }
+        mp.start()
+    }
+
+    private fun stopQuizAudio() {
+        val mp = quizAudio ?: return
+        quizAudio = null
+        runCatching { if (mp.isPlaying) mp.stop() }
+        runCatching { mp.release() }
+    }
+
+    private fun populateDots(n: Int) {
+        val row = quizDots ?: return
+        row.removeAllViews()
+        val colors = intArrayOf(Ui.CORAL, Ui.SUN, Ui.SKY, Ui.PURPLE, Ui.PINK, Ui.OK)
+        for (i in 0 until n) {
+            val dot = View(this).apply {
+                background = Ui.bg(this@PlayerActivity, colors[i % colors.size], 8)
+            }
+            row.addView(dot, LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                leftMargin = dp(6)
+                rightMargin = dp(6)
+            })
+        }
+    }
+
+    /** 互动卡片只建一次；后面每次换数字只改内容，不重复 inflate */
+    private fun ensureQuizOverlay() {
+        if (quizOverlay != null) return
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(40), dp(28), dp(40), dp(26))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Ui.SURFACE_HI, Ui.SURFACE),
+            ).apply {
+                cornerRadius = dp(28).toFloat()
+                setStroke(dp(3), Ui.ACCENT)
+            }
+        }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val avatar = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            background = Ui.bg(this@PlayerActivity, Ui.SURFACE, 30)
+        }
+        head.addView(avatar, LinearLayout.LayoutParams(dp(58), dp(58)))
+        val nameBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        nameBox.addView(TextView(this).apply {
+            text = "加一"
+            setTextSize(21f)
+            setTextColor(Ui.TEXT)
+            paint.isFakeBoldText = true
+        })
+        nameBox.addView(TextView(this).apply {
+            text = "陪你看动画 · 数一数"
+            setTextSize(12f)
+            setTextColor(Ui.TEXT_DIM)
+        })
+        head.addView(nameBox)
+        card.addView(head, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val bubble = TextView(this).apply {
+            text = "加一，加一，这是几？"
+            setTextSize(30f)
+            setTextColor(Ui.TEXT)
+            gravity = Gravity.CENTER
+            paint.isFakeBoldText = true
+            setPadding(0, dp(18), 0, dp(2))
+            maxLines = 2
+        }
+        card.addView(bubble)
+
+        val number = TextView(this).apply {
+            text = "?"
+            setTextSize(116f)
+            setTextColor(Ui.SUN)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            paint.isFakeBoldText = true
+        }
+        val flipCard = FrameLayout(this).apply {
+            background = Ui.bg(this@PlayerActivity, Ui.SURFACE_HI, 24, 0, 3, 0x99FFC93C.toInt())
+            clipToOutline = true
+            elevation = dp(6).toFloat()
+            cameraDistance = dp(2400).toFloat()
+        }
+        flipCard.addView(number, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER,
+        ))
+        card.addView(flipCard, LinearLayout.LayoutParams(dp(300), dp(208)).apply {
+            topMargin = dp(8)
+            bottomMargin = dp(16)
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+
+        val dots = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        card.addView(dots, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val hint = TextView(this).apply {
+            text = "大声说出答案吧！"
+            setTextSize(15f)
+            setTextColor(Ui.TEXT_DIM)
+            gravity = Gravity.CENTER
+        }
+        card.addView(hint)
+
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(Ui.SUN)
+            progressBackgroundTintList =
+                android.content.res.ColorStateList.valueOf(0x33FFFFFF)
+            minimumHeight = dp(6)
+        }
+        card.addView(bar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(6),
+        ).apply { topMargin = dp(14) })
+
+        val ov = FrameLayout(this).apply {
+            setBackgroundColor(0xDF0E0838.toInt())
+            isClickable = true
+            visibility = View.GONE
+        }
+        ov.addView(card, FrameLayout.LayoutParams(dp(600), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        rootView.addView(ov, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+
+        quizOverlay = ov
+        quizBubble = bubble
+        quizNumberText = number
+        quizDots = dots
+        quizCountBar = bar
+        quizHint = hint
+        quizFlipCard = flipCard
+    }
+
+    override fun onStart() {
+        super.onStart()
+        handler.removeCallbacks(quizTick)
+        handler.post(quizTick)
+    }
+
     override fun onStop() {
         super.onStop()
+        // 退到后台时把互动收掉，别让童声在后台继续念
+        if (quizShowing) dismissQuiz(false)
+        handler.removeCallbacks(quizTick)
         persistProgress()
         player?.pause()
     }
@@ -1266,6 +2639,11 @@ class PlayerActivity : Activity() {
         handler.removeCallbacks(clearPendingSeek)
         handler.removeCallbacks(hideSeekHint)
         handler.removeCallbacks(hideTitle)
+        handler.removeCallbacks(quizCountdownTick)
+        handler.removeCallbacks(quizTick)
+        stopQuizAudio()
+        resolverPool?.shutdownNow()
+        resolverPool = null
         player?.release()
         player = null
         super.onDestroy()

@@ -2,6 +2,7 @@ package com.dpadtv.client
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -32,6 +33,7 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,8 +41,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 原生客户端主界面。刻意不用 XML 布局、不引 AppCompat/Leanback：
@@ -54,6 +58,52 @@ class MainActivity : Activity() {
     private lateinit var api: Api
     private lateinit var imageLoader: ImageLoader
     private lateinit var root: FrameLayout
+
+    /**
+     * 首页强制置顶的 12 部动画。顺序固定，封面走内置资源，不依赖服务端推荐接口是否返回它们。
+     * cover 字段以 "pin:" 开头，渲染时直接映射到本地 drawable。
+     */
+    private val pinnedAnimeSpecs = listOf(
+        "小鸡JaKi在哪儿" to "pin:01",
+        "宝贝多米" to "pin:02",
+        "工程车乐园" to "pin:03",
+        "趣趣知知鸟" to "pin:04",
+        "天线宝宝" to "pin:05",
+        "花园宝宝" to "pin:06",
+        "尼欧欧" to "pin:07",
+        "瑞奇宝宝" to "pin:08",
+        "玛莎和熊" to "pin:09",
+        "宝贝赳赳" to "pin:10",
+        "彩泥小精灵" to "pin:11",
+        "依娜和恰恰" to "pin:12",
+    )
+
+    private val pinnedCoverRes = mapOf(
+        "pin:01" to R.drawable.pin_01,
+        "pin:02" to R.drawable.pin_02,
+        "pin:03" to R.drawable.pin_03,
+        "pin:04" to R.drawable.pin_04,
+        "pin:05" to R.drawable.pin_05,
+        "pin:06" to R.drawable.pin_06,
+        "pin:07" to R.drawable.pin_07,
+        "pin:08" to R.drawable.pin_08,
+        "pin:09" to R.drawable.pin_09,
+        "pin:10" to R.drawable.pin_10,
+        "pin:11" to R.drawable.pin_11,
+        "pin:12" to R.drawable.pin_12,
+    )
+
+    private fun pinNormTitle(s: String): String =
+        s.lowercase().replace(Regex("""[\s:：·・,，.。!！?？\-—_()（）\[\]【】]"""), "")
+
+    /** 首页动画推荐统一入口：12 部指定动画固定置顶，后面的服务端推荐照原顺序保留 */
+    private fun applyPinnedAnime(type: String, items: List<DoubanItem>): List<DoubanItem> {
+        if (type != "anime") return items
+        val pinnedNorms = pinnedAnimeSpecs.map { pinNormTitle(it.first) }.toSet()
+        val rest = items.filter { pinNormTitle(it.title) !in pinnedNorms }
+        val pinned = pinnedAnimeSpecs.map { (title, cover) -> DoubanItem(title, cover, "") }
+        return pinned + rest
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var job: Job? = null
 
@@ -78,9 +128,17 @@ class MainActivity : Activity() {
     private var liveListView: ListView? = null
     /** 列表当前焦点所在的行号（selectedItemPosition 会因数据刷新失效，自己记一份） */
     private var livePos = 0
-    private var mediaType = "movie"
+    private var mediaType = "anime"
     private var recommendPage = 0
-    private var recommendTag = "热门"
+    private var recommendTag = "动漫"
+    private var recommendLoaded = false
+    /** 首页当前网格：后台静默刷新推荐后直接 notifyDataSetChanged，不用整页重建 */
+    private var recommendGrid: android.widget.GridView? = null
+    /** 首页海报行高缓存：整页 ScrollView 里 GridView 不滚动，需要自己算总高度 */
+    private var homePosterRowHeightPx = 0
+    /** 分类 → 本次进程里已拉到的列表：来回切分类先秒出缓存，再后台刷新 */
+    private val categoryCache = HashMap<String, List<DoubanItem>>()
+    private var selectedPosterCell: View? = null
     private var isLoadingMore = false
     private var noMoreRecommend = false
     private var suppressAutoLoad = false
@@ -90,7 +148,7 @@ class MainActivity : Activity() {
     private var sourceFilter = ""
     /** 搜索框里还没提交的文字，用于页面重建时恢复 */
     private var searchDraft = ""
-    private var busyDialog: AlertDialog? = null
+    private var busyView: TextView? = null
     /** 首页右上角更新胶囊的容器：检测是异步的，结果回来时要能就地把胶囊插进去 */
     private var capsuleHost: LinearLayout? = null
     /** 设置页页脚（版本号 + 有没有新版本），检测结果回来时同样要就地刷新 */
@@ -112,7 +170,7 @@ class MainActivity : Activity() {
     private val INK = Ui.ON_ACCENT
     private val TEXT_COLOR = Ui.TEXT
     private val PANEL = Ui.SURFACE_HI
-    private val BRIGHTER_TEXT = 0xFFCBD5E1.toInt()
+    private val BRIGHTER_TEXT = Ui.TEXT
 
     /**
      * 给任意可聚焦控件装上焦点视觉。
@@ -174,12 +232,19 @@ class MainActivity : Activity() {
 
         fun render(focusedNow: Boolean) {
             // 焦点只用亮色外框表示：不改填充、不反转文字颜色。
-            // （早期用蓝底+深色字，深色主题下反而显得脏；白框在深色背景上已经足够醒目）
             view.background = if (focusedNow) focused else normal
             view.setPadding(padLeft, padTop, padRight, padBottom)
             val s = if (focusedNow) focusScale else 1f
-            view.scaleX = s
-            view.scaleY = s
+            val z = if (focusedNow) dp(10).toFloat() else 0f
+            if (view.isAttachedToWindow) {
+                // 放大 + 浮起阴影平滑过渡，遥控器移动时焦点不会硬跳
+                view.animate().scaleX(s).scaleY(s).translationZ(z)
+                    .setDuration(if (focusedNow) 150 else 110).start()
+            } else {
+                view.scaleX = s
+                view.scaleY = s
+                view.translationZ = z
+            }
         }
 
         // 立刻按当前状态渲染一次：Adapter 复用时控件可能本来就是聚焦的，
@@ -227,28 +292,59 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        UiSound.init(this)
+        UiSound.enabled = prefs.soundEffects
         api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
         api.restoreCookie(prefs.cookie)
-        imageLoader = ImageLoader(api)
+        imageLoader = ImageLoader(api, coverDiskDir())
+        // 启动后台清理两天内没再看过的视频缓存（30 分钟内只扫一次）
+        PlaybackCache.purgeExpiredAsync(this)
         maybeCheckUpdate()
 
         root = FrameLayout(this)
-        root.setBackgroundColor(Ui.BG)
+        root.setBackground(Ui.screenBg())
         setContentView(root)
         hideSystemUi()
 
-        if (prefs.serverUrl.isEmpty()) showSetup() else showBoot()
+        // 上次已经确认过是强制更新（比如装到一半退回来），不等网络、先把门拦住
+        maybeShowPendingForceGate()
+
+        // 冷启动统一先展示启动图：后台趁机把豆瓣推荐和封面刮削跑完再进首页，
+        // 不给用户看到半成品海报墙；已有本地缓存时也至少露脸 2 秒，最多等刮削 6.5 秒。
+        if (prefs.serverUrl.isEmpty()) {
+            showRecommend()
+        } else {
+            showBoot()
+        }
     }
 
+    private fun coverDiskDir(): java.io.File = java.io.File(cacheDir, "cover_cache")
+
     override fun onDestroy() {
+        forceDialog?.dismiss()
+        forceDialog = null
         qrServer?.stop()
         scope.cancel()
         super.onDestroy()
     }
 
+    private var resumedOnce = false
+
     override fun onResume() {
         super.onResume()
         hideSystemUi()
+        // 强制更新没装完之前，每次回到前台都重新拦住
+        maybeShowPendingForceGate()
+        // 从系统安装器取消回来：把按钮恢复，提示可以再下一次
+        if (forceDialog?.isShowing == true && !forceDownloading &&
+            forceBar?.visibility == View.VISIBLE
+        ) {
+            forceBtn?.isEnabled = true
+            forceMsg?.text = "如果刚才取消了安装，点「立即更新」可以再下一次。"
+        }
+        // 从播放器回来刷新「继续看」进度
+        if (resumedOnce && currentScreen == "recommend") showRecommend()
+        resumedOnce = true
     }
 
     private fun hideSystemUi() {
@@ -282,19 +378,22 @@ class MainActivity : Activity() {
             "qradd" -> { qrServer?.stop(); qrServer = null; showSources() }
             // 结果页回到发起搜索的那一页，而不是无条件回首页
             "results" -> backFromResults()
-            "serversettings" -> if (prefs.serverUrl.isEmpty()) super.onBackPressed() else showSetup()
+            "serversettings" -> showSetup()
+            "subscriptions", "nassync" -> showSetup()
             "detail" -> backFromDetail()
             "live", "setup", "history" -> showRecommend()
             "sources" -> if (sourcesOrigin == "setup") showSetup() else showRecommend()
             "home" -> showRecommend()
             // 首页不再直接退出：卡片 → 顶部按钮 → 退出确认，逐级退
-            "recommend" -> backFromRecommend()
+            // 儿童电视：首页按返回直接退出，不做二次确认弹窗
+            "recommend" -> finish()
             // 导入流程内的页面：逐级退回上一级，而不是退出 App
             "input" -> showAddSource()
             "manualadd" -> showAddSource()
             "addsource" -> showSources()
             "import" -> showSources()
             "homebar", "playsettings" -> showSetup()
+            "watchtime" -> showRecommend()
             "boot" -> super.onBackPressed()
             else -> showRecommend()
         }
@@ -306,6 +405,9 @@ class MainActivity : Activity() {
      * 所以在派发之前判断：邻居不在同一个栏里，就直接吞掉按键。
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 按键音统一在这里放：Activity 最先拿到遥控器事件，
+        // 不管焦点最后落在胶囊、海报还是列表行上，反馈都一致
+        UiSound.onKey(event)
         if (event.action == KeyEvent.ACTION_DOWN &&
             (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT || event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
         ) {
@@ -333,7 +435,7 @@ class MainActivity : Activity() {
     /* ------------------------------------------------------------ 品牌标识 */
 
     /**
-     * DpadTV wordmark。刻意用文字 + 形状拼出来（不引图片资源）：
+     * 「加一」wordmark。刻意用文字 + 形状拼出来（不引图片资源）：
      * 任意分辨率都清晰，也不给 APK 增加体积。
      */
     private fun brandRow(showTagline: Boolean = true): LinearLayout {
@@ -357,13 +459,12 @@ class MainActivity : Activity() {
             },
         )
 
-        // 字标：Dpad 白 + TV 高亮
+        // 字标：中文名统一白色（拆色时「一」看着像下划线）
         row.addView(
             TextView(this).apply {
-                val text = SpannableString("DpadTV")
-                text.setSpan(ForegroundColorSpan(TEXT_COLOR), 0, 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                text.setSpan(ForegroundColorSpan(ACCENT), 4, 6, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                text.setSpan(StyleSpan(Typeface.BOLD), 0, 6, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                val text = SpannableString("加一")
+                text.setSpan(ForegroundColorSpan(TEXT_COLOR), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                text.setSpan(StyleSpan(Typeface.BOLD), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 setText(text)
                 setTextSize(23f)
                 setPadding(dp(10), 0, dp(12), 0)
@@ -419,8 +520,8 @@ class MainActivity : Activity() {
             // 输入框不放大：放大后它会比父容器宽出 46px，实测会导致聚焦状态首字符渲染异常
             applyFocusStyle(
                 view = this,
-                normalBg = 0xFF111827.toInt(),
-                focusedBg = 0xFF1E3A5F.toInt(),
+                normalBg = Ui.SURFACE,
+                focusedBg = Ui.SURFACE_HI,
                 focusScale = 1f,
                 onFocusChanged = { hasFocus ->
                     if (hasFocus) {
@@ -656,15 +757,27 @@ class MainActivity : Activity() {
         val meta: TextView,
     )
 
+    /** 观看历史卡：比 PosterHolder 多一条底部进度条 + 进度说明 */
+    private class HistoryHolder(
+        val cell: LinearLayout,
+        val img: ImageView,
+        val title: TextView,
+        val meta: TextView,
+        val fill: View,
+        val rest: View,
+    )
+
     /**
-     * 海报卡：圆角封面 + 评分角标 + 两行标题。
-     * 首页、搜索结果、继续观看共用同一套，三处的观感才一致。
-     * 圆角靠 clipToOutline 裁剪图片本身（给图片设背景圆角是没用的，图会盖住圆角）。
+     * 儿童电视海报卡：12dp 圆角竖版封面 + 片名（14sp、单行居中）。
+     * 不显示评分、年份、集数等元信息，名字固定在海报下方，长短一致不上下跳。
      */
     private fun buildPoster(): PosterHolder {
         val cell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setPadding(0, dp(3), 0, dp(4))
+            setBackgroundColor(Color.TRANSPARENT)
+            clipChildren = false
+            clipToPadding = false
         }
         val frame = FrameLayout(this)
         val img = ImageView(this).apply {
@@ -674,45 +787,28 @@ class MainActivity : Activity() {
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
                     outline.setRoundRect(
-                        0, 0, view.width, view.height, dp(Ui.R_CARD).toFloat(),
+                        0, 0, view.width, view.height, dp(Ui.R_POSTER).toFloat(),
                     )
                 }
             }
         }
         frame.addView(img, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val badge = TextView(this).apply {
-            setTextSize(11f)
-            setTextColor(INK)
-            setPadding(dp(7), dp(2), dp(7), dp(3))
-            background = Ui.bg(this@MainActivity, ACCENT, 6)
-            visibility = View.GONE
-        }
-        frame.addView(badge, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END,
-        ).apply {
-            topMargin = dp(6)
-            rightMargin = dp(6)
-        })
+        val badge = TextView(this).apply { visibility = View.GONE }
         cell.addView(frame, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(206)))
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(160)))
         val title = TextView(this).apply {
-            setTextSize(13f)
+            setTextSize(14f)
             setTextColor(TEXT_COLOR)
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(7), 0, 0)
-        }
-        cell.addView(title)
-        val meta = TextView(this).apply {
-            setTextSize(12f)
-            setTextColor(Ui.TEXT_FAINT)
             maxLines = 1
-            setPadding(0, dp(2), 0, 0)
-            visibility = View.GONE
+            isSingleLine = true
+            gravity = Gravity.CENTER_HORIZONTAL
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(4), 0, 0)
         }
+        cell.addView(title, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val meta = TextView(this).apply { visibility = View.GONE }
         cell.addView(meta)
         val holder = PosterHolder(cell, img, badge, title, meta)
         cell.tag = holder
@@ -727,27 +823,214 @@ class MainActivity : Activity() {
         rating: String = "",
     ) {
         holder.title.text = title
-        holder.meta.text = meta
-        holder.meta.visibility = if (meta.isEmpty()) View.GONE else View.VISIBLE
-        if (rating.isEmpty()) {
-            holder.badge.visibility = View.GONE
-        } else {
-            holder.badge.text = "★ $rating"
-            holder.badge.visibility = View.VISIBLE
-        }
+        holder.meta.visibility = View.GONE
+        holder.badge.visibility = View.GONE
         // 复用时要校验 URL，否则快速滚动会把上一张图贴到新卡片上
         holder.img.tag = cover
-        holder.img.setImageBitmap(null)
-        imageLoader.load(cover, dp(200), dp(300)) { bmp ->
-            if (holder.img.tag == cover) holder.img.setImageBitmap(bmp)
+        holder.img.setImageResource(R.drawable.poster_placeholder)
+        if (cover.isBlank()) return
+        if (cover.startsWith("pin:")) {
+            val res = pinnedCoverRes[cover] ?: 0
+            if (res != 0) holder.img.setImageResource(res)
+            return
+        }
+        imageLoader.load(cover, dp(260), dp(390)) { bmp ->
+            if (holder.img.tag == cover) {
+                if (bmp != null) holder.img.setImageBitmap(bmp)
+                else holder.img.setImageResource(R.drawable.poster_placeholder)
+            }
+        }
+    }
+
+    /** 历史卡：海报 + 底部进度条 + 片名 + 「已看 42% · 还剩 29 分钟」 */
+    private fun buildHistoryCard(): HistoryHolder {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(4), dp(6), dp(8))
+            isFocusable = true
+            isFocusableInTouchMode = true
+            clipChildren = false
+        }
+        applyFocusStyle(
+            cell, Color.TRANSPARENT,
+            focusScale = 1.03f, inset = 0,
+            focusedOutline = ACCENT, radiusDp = Ui.R_POSTER,
+        )
+        val frame = FrameLayout(this).apply {
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(Ui.R_POSTER).toFloat())
+                }
+            }
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, Ui.R_POSTER)
+        }
+        val img = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.poster_placeholder)
+        }
+        frame.addView(img, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val track = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(2).toFloat())
+                }
+            }
+        }
+        val fill = View(this).apply { setBackgroundColor(Ui.CORAL) }
+        val rest = View(this).apply { setBackgroundColor(0x33FFFFFF) }
+        track.addView(fill, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        track.addView(rest, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 0.0001f))
+        cell.addView(frame, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(246)))
+        // 进度条放在海报下沿之外：压在图上会被圆角切掉一截，10% 时几乎看不见
+        cell.addView(track, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(4),
+        ).apply { topMargin = dp(6); leftMargin = dp(10); rightMargin = dp(10) })
+        val title = TextView(this).apply {
+            setTextSize(14f)
+            setTextColor(TEXT_COLOR)
+            maxLines = 1
+            isSingleLine = true
+            gravity = Gravity.CENTER_HORIZONTAL
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(8), 0, 0)
+        }
+        cell.addView(title)
+        val meta = TextView(this).apply {
+            setTextSize(12f)
+            setTextColor(Ui.TEXT_DIM)
+            maxLines = 1
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(3), 0, 0)
+        }
+        cell.addView(meta)
+        val holder = HistoryHolder(cell, img, title, meta, fill, rest)
+        cell.tag = holder
+        return holder
+    }
+
+    private fun bindHistoryCard(holder: HistoryHolder, h: HistoryEntry) {
+        holder.title.text = h.title
+        holder.meta.text = resumeMeta(h)
+        val pct = if (h.durationMs > 0) {
+            ((h.positionMs * 100) / h.durationMs).toInt().coerceIn(0, 100)
+        } else 0
+        (holder.fill.layoutParams as LinearLayout.LayoutParams).weight =
+            pct.toFloat().coerceAtLeast(0.4f)
+        (holder.rest.layoutParams as LinearLayout.LayoutParams).weight =
+            (100 - pct).toFloat().coerceAtLeast(0.01f)
+        holder.fill.requestLayout()
+        holder.rest.requestLayout()
+        holder.img.tag = h.cover
+        holder.img.setImageResource(R.drawable.poster_placeholder)
+        if (h.cover.isNotBlank()) {
+            imageLoader.load(h.cover, dp(260), dp(390)) { bmp ->
+                if (holder.img.tag == h.cover && bmp != null) holder.img.setImageBitmap(bmp)
+            }
         }
     }
 
     private fun posterGrid(columns: Int): GridView = newGrid().apply {
         numColumns = columns
-        horizontalSpacing = dp(12)
-        verticalSpacing = dp(6)
+        horizontalSpacing = dp(24)
+        verticalSpacing = dp(12)
         setPadding(0, dp(4), 0, 0)
+        clipChildren = false
+        clipToPadding = false
+        // 遥控器焦点必须留在 GridView 自己身上。
+        // 之前海报卡是 focusable 的，方向键进入网格后焦点落到某一个卡片上，
+        // 但卡片没有焦点样式、OK 也不触发点击 —— 表现就是「首页海报墙按不动」。
+        // 让 GridView 统一处理选中和点击，卡片只负责画选中框。
+        descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        // 部分电视盒子和模拟器会被鼠标/触屏带进 touch mode，GridView 在 touch mode 下
+        // 不处理 OK 键，表现为「选中框有了，按 OK 没反应」。这里显式把 OK 转成 item click，
+        // 不管当前是不是 touch mode 都能进详情/续播。
+        setOnKeyListener { _, code, ev ->
+            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                if (ev.action == KeyEvent.ACTION_UP) {
+                    val pos = selectedItemPosition
+                    val child = selectedView
+                        ?: getChildAt(pos - firstVisiblePosition)
+                    if (pos >= 0 && child != null && adapter != null) {
+                        performItemClick(child, pos, adapter.getItemId(pos))
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /** 首页整页滚动：GridView 不自己滚，按实际行高算出总高度塞进 ScrollView */
+    private fun homeGridHeight(grid: android.widget.GridView, count: Int): Int {
+        if (homePosterRowHeightPx <= 0) {
+            val probe = buildPoster().cell
+            probe.measure(
+                View.MeasureSpec.makeMeasureSpec(dp(150), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            homePosterRowHeightPx = probe.measuredHeight.coerceAtLeast(dp(150))
+        }
+        // GridView 在首次 onMeasure 前 getNumColumns() 返回 0，不能直接用，首页固定 6 列
+        val cols = grid.numColumns.takeIf { it > 1 } ?: 6
+        val rows = ((count + cols - 1) / cols).coerceAtLeast(1)
+        return grid.paddingTop + grid.paddingBottom +
+            rows * homePosterRowHeightPx + (rows - 1) * grid.verticalSpacing
+    }
+
+    private var homeGridRowCorrected = false
+
+    private fun updateHomeGridHeight(grid: android.widget.GridView, count: Int) {
+        val h = homeGridHeight(grid, count)
+        val lp = grid.layoutParams
+        if (lp != null && lp.height != h) {
+            lp.height = h
+            grid.layoutParams = lp
+        }
+        if (!homeGridRowCorrected) {
+            grid.post {
+                val c = grid.getChildAt(0)
+                if (c != null && c.height > 0) {
+                    homeGridRowCorrected = true
+                    if (c.height != homePosterRowHeightPx) {
+                        homePosterRowHeightPx = c.height
+                        val hh = homeGridHeight(grid, grid.adapter?.count ?: count)
+                        val p = grid.layoutParams
+                        if (p != null) { p.height = hh; grid.layoutParams = p }
+                    }
+                    grid.scrollTo(0, 0)
+                }
+            }
+        }
+    }
+
+    /** 海报被选中时，保证它在整页 ScrollView 的可视区域里（大图/顶栏跟着一起滚走） */
+    private fun scrollHomeCellIntoView(
+        scroll: android.widget.ScrollView,
+        grid: android.widget.GridView,
+        cell: View,
+    ) {
+        if (cell.top == 0 && cell.bottom == 0) return
+        val topInPage = grid.top + cell.top
+        val bottomInPage = grid.top + cell.bottom
+        val viewTop = scroll.scrollY
+        val viewBottom = viewTop + scroll.height
+        val marginTop = dp(16)
+        val marginBottom = dp(24)
+        val target = when {
+            topInPage - marginTop < viewTop -> topInPage - marginTop
+            bottomInPage + marginBottom > viewBottom ->
+                bottomInPage + marginBottom - scroll.height
+            else -> return
+        }
+        scroll.smoothScrollTo(0, target.coerceAtLeast(0))
     }
 
     /** 把任意 View 裁成圆角（图片必须裁 View 本身，只给背景设圆角会被图盖住） */
@@ -760,23 +1043,34 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 非模态加载提示：右下角一行小字，不抢焦点、不弹窗、不挡内容。
+     * 电视上频繁弹 AlertDialog 太打扰（搜索/刷新/测活都走这里），改成角标提示。
+     */
     private fun progress(text: String = "加载中…") {
         dismissProgress()
-        busyDialog = AlertDialog.Builder(this)
-            .setMessage(text)
-            // 网络挂住时不能把用户锁死在弹窗里（公共采集站经常超时）
-            .setCancelable(true)
-            .setOnCancelListener {
-                job?.cancel()
-                busyDialog = null
-                toast("已取消")
-            }
-            .show()
+        val tv = TextView(this).apply {
+            setText(text)
+            setTextSize(14f)
+            setTextColor(Ui.TEXT)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = Ui.bg(this@MainActivity, 0xE6271C6B.toInt(), 12)
+            isFocusable = false
+            isClickable = false
+        }
+        root.addView(tv, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END,
+        ).apply {
+            rightMargin = dp(28); bottomMargin = dp(28)
+        })
+        busyView = tv
     }
 
     private fun dismissProgress() {
-        busyDialog?.dismiss()
-        busyDialog = null
+        busyView?.let { root.removeView(it) }
+        busyView = null
     }
 
     private fun toast(msg: String) {
@@ -803,7 +1097,7 @@ class MainActivity : Activity() {
         val ring = InsetDrawable(
             GradientDrawable().apply {
                 // 极淡的强调色填充 + 2dp 描边：比纯描边更容易看出「整行被选中」
-                setColor(0x1A38BDF8)
+                setColor(0x1AFFC93C)
                 cornerRadius = dp(Ui.R_CARD).toFloat()
                 setStroke(dp(2), ACCENT)
             },
@@ -877,7 +1171,12 @@ class MainActivity : Activity() {
     }
 
     /** 统一切到后台线程调用 API，异常在 UI 线程上提示。 */
-    private fun <T> runApi(loading: String? = "加载中…", block: () -> T, then: (T) -> Unit) {
+    private fun <T> runApi(
+        loading: String? = "加载中…",
+        block: () -> T,
+        then: (T) -> Unit,
+        onError: ((Exception) -> Unit)? = null,
+    ) {
         job?.cancel()
         if (loading != null) progress(loading)
         job = scope.launch {
@@ -885,16 +1184,14 @@ class MainActivity : Activity() {
                 val result = withContext(Dispatchers.IO) { block() }
                 dismissProgress()
                 then(result)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 dismissProgress()
-                val msg = describe(e)
-                // 以前失败只弹一个一秒就消失的 toast，网络抖动时用户会以为「点了没反应」
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("请求失败")
-                    .setMessage(msg)
-                    .setPositiveButton("重试") { _, _ -> runApi(loading, block, then) }
-                    .setNegativeButton("取消", null)
-                    .show()
+                // 失败只给一条轻量 toast，不再弹「请求失败」对话框打断观看；
+                // 需要重试时再点一次即可。
+                onError?.invoke(e)
+                toast(describe(e))
             }
         }
     }
@@ -919,71 +1216,95 @@ class MainActivity : Activity() {
 
     /* --------------------------------------------------------- 启动与服务器配置 */
 
-    /** 启动页：先自动连服务器（同时拉取服务端下发的片源配置），再进首页。 */
+    /** 启动页：铺满整张高清小电视插画壁纸，不叠任何文字/按钮/转圈；后台趁机做海报刮削 */
     private fun showBoot() {
         currentScreen = "boot"
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(56), dp(36), dp(56), dp(36))
-        }
-        col.addView(brandRow())
-        col.addView(TextView(this).apply {
-            text = "正在连接服务器…"
-            setTextSize(18f)
-            setTextColor(Ui.TEXT_DIM)
-            setPadding(0, dp(18), 0, dp(4))
-        })
-        col.addView(TextView(this).apply {
-            text = api.baseUrl
-            setTextSize(13f)
-            setTextColor(Ui.TEXT_FAINT)
-        })
-        // 转圈比一行静态文字更能说明「还在努力」，网络慢时用户不会以为卡死
-        col.addView(
-            android.widget.ProgressBar(this).apply { isIndeterminate = true },
-            LinearLayout.LayoutParams(dp(36), dp(36)).apply { topMargin = dp(20) },
-        )
-        col.addView(
-            button("重新连接") { autoConnect() },
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44),
-            ).apply { topMargin = dp(20) },
-        )
-        col.addView(button("手动设置服务器") { showSetup() })
-        // 垂直水平居中，别让开机画面孤零零挂在左上角
-        setScreen(FrameLayout(this).apply {
-            addView(col, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
-            ))
-        })
+        val stage = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        stage.addView(ImageView(this).apply {
+            setImageResource(R.drawable.boot_splash)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        setScreen(stage)
         autoConnect()
     }
 
-    private fun autoConnect() {
-        runApi("正在连接服务器…", {
-            val first = api.status()
-            val st = if (first.passwordRequired && !first.verified) {
-                api.login(prefs.password)
-            } else {
-                first
+    /**
+     * 启动图停留期间后台预热首页：
+     * 拉豆瓣动画推荐并补齐封面（刮削），启动图至少展示 2 秒、最多等 6.5 秒；
+     * 超时或失败就退回上次缓存的海报墙；能拉到新数据就当次收藏。
+     */
+    private fun warmStartHome() {
+        job?.cancel()
+        val bootStarted = android.os.SystemClock.elapsedRealtime()
+        val cached = applyPinnedAnime("anime", prefs.cachedRecommend("anime"))
+        job = scope.launch {
+            val fetch = async(Dispatchers.IO) {
+                runCatching { api.enrichDoubanCovers(api.douban("anime", "动漫", 0, 48)) }.getOrNull()
             }
-            // 服务端还可能下发 DEFAULT_SUBSCRIPTIONS（订阅链接），需要再解析一次；
-            // 解析失败（例如内网地址被防 SSRF 拦掉）不影响其它通道
-            val subSources = if (prefs.sources().isEmpty() && st.defaultSources.isEmpty()) {
-                st.defaultSubscriptions.flatMap { url ->
-                    runCatching { api.importSourceList(url) }.getOrDefault(emptyList())
-                }
+            val freshRaw = withTimeoutOrNull(6_500L) { fetch.await() }
+            val items = freshRaw?.takeIf { it.isNotEmpty() }?.let { applyPinnedAnime("anime", it) } ?: cached
+            val remain = 2_000L - (android.os.SystemClock.elapsedRealtime() - bootStarted)
+            if (remain > 0) delay(remain)
+            if (isFinishing || isDestroyed) return@launch
+            if (items.isNotEmpty()) {
+                mediaType = "anime"
+                recommendTag = "动漫"
+                recommendItems = items
+                recommendLoaded = true
+                recommendPage = 0
+                noMoreRecommend = false
+                isLoadingMore = false
+                categoryCache["anime"] = items
+                prefs.saveRecommendCache("anime", items)
             } else {
-                emptyList()
+                // 新数据和缓存都没有：直接进首页空态，不再重复转圈
+                recommendItems = emptyList()
+                recommendLoaded = true
+                noMoreRecommend = true
             }
-            st to subSources
-        }, { (st, subSources) ->
-            seedFromServer(st, subSources)
             showRecommend()
-        })
+        }
+    }
+
+    private fun autoConnect() {
+        // 本地已有片源：启动图留着别动，后台趁机把推荐和封面刮削跑完再进首页
+        if (prefs.sources().isNotEmpty() && prefs.serverUrl.isNotEmpty()) {
+            warmStartHome()
+            return
+        }
+        // 启动自动连接失败时不弹错误框卡在启动页：静默降级到本地模式（搜索页），
+        // 片源/订阅照常用；想修服务器去设置页。这样网络抖动或填错地址都不会卡死。
+        progress("正在连接服务器…")
+        job?.cancel()
+        job = scope.launch {
+            try {
+                // 本地已经有片源时不用再问 /api/status（那只是用来首次下发片源的）：
+                // 少等一次网络请求，直接进首页加载推荐
+                val result = withContext(Dispatchers.IO) {
+                    if (prefs.sources().isNotEmpty()) return@withContext null
+                    val first = api.status()
+                    val st = if (first.passwordRequired && !first.verified) api.login(prefs.password) else first
+                    val subSources = if (prefs.sources().isEmpty() && st.defaultSources.isEmpty()) {
+                        st.defaultSubscriptions.flatMap { u ->
+                            runCatching { api.importSourceList(u) }.getOrDefault(emptyList())
+                        }
+                    } else emptyList()
+                    st to subSources
+                }
+                dismissProgress()
+                if (result != null) seedFromServer(result.first, result.second)
+                showRecommend()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                dismissProgress()
+                toast("服务器连接失败：" + describe(e))
+                recommendLoaded = true
+                noMoreRecommend = true
+                showRecommend()
+            }
+        }
     }
 
     /**
@@ -996,10 +1317,6 @@ class MainActivity : Activity() {
             prefs.saveSources(serverSources)
             toast("已从服务器同步 ${serverSources.size} 个片源")
         }
-        if (prefs.liveUrls().isEmpty() && st.defaultLiveSources.isNotEmpty()) {
-            prefs.saveLiveUrls(st.defaultLiveSources)
-            prefs.activeLiveUrl = st.defaultLiveSources.first()
-        }
     }
 
     /* --------------------------------------------------------- 源列表的导入 */
@@ -1010,30 +1327,12 @@ class MainActivity : Activity() {
      */
     private fun importText(text: String) {
         val sources = api.parseSourceList(text)
-        val lives = api.parseLiveSources(text)
-        if (sources.isEmpty() && lives.isEmpty()) {
+        if (sources.isEmpty()) {
             toast("没解析出片源。支持：网页版导出的 LibreTV-Settings_*.json、SourceList JSON、TVBOX 配置")
             return
         }
         val added = prefs.addSources(sources)
-        var liveAdded = 0
-        if (lives.isNotEmpty()) {
-            val current = prefs.liveSources()
-            for (src in lives) {
-                val idx = current.indexOfFirst { it.url == src.url }
-                when {
-                    idx < 0 -> {
-                        current.add(src)
-                        liveAdded++
-                    }
-                    current[idx].name.isEmpty() && src.name.isNotEmpty() -> current[idx] = src
-                }
-            }
-            prefs.saveLiveSources(current)
-            if (prefs.activeLiveUrl.isEmpty()) prefs.activeLiveUrl = current.first().url
-        }
-        val liveNote = if (liveAdded > 0) "，直播源新增 $liveAdded" else ""
-        toast("片源 ${sources.size} 个（新增 $added）$liveNote")
+        toast("片源 ${sources.size} 个（新增 $added）")
         showSources()
     }
 
@@ -1226,31 +1525,33 @@ class MainActivity : Activity() {
      */
     private fun showSetup() {
         currentScreen = "setup"
-        val hasServer = prefs.serverUrl.isNotEmpty()
-        if (prefs.serverUrl.isNotEmpty()) showSetupCompact() else showServerSettings()
+        // 改造：设置页始终先进摘要页（服务器可选，不再是强制入口）
+        showSetupCompact()
     }
 
     /** 设置页底部的项目主页：开源后方便别人找到仓库，不抢眼但有存在感 */
     private fun githubFooter(): TextView = TextView(this).apply {
         val latest = prefs.latestTag
-        val hasNew = UpdateChecker.isNewer(latest, BuildConfig.VERSION_NAME)
+        val hasNew = prefs.latestApk.isNotEmpty() ||
+            UpdateChecker.isNewer(latest, BuildConfig.VERSION_NAME)
         val devTag = if (BuildConfig.TEST_BUILD) "（测试版）" else ""
-        val head = "DpadTV v" + BuildConfig.VERSION_NAME + devTag + if (hasNew) "  •  有新版本 $latest" else ""
-        val tail = "\n项目主页  github.com/AresCNZJ/DpadTV\n" +
+        val head = "加一 v" + BuildConfig.VERSION_NAME + devTag +
+            if (hasNew) "  •  有新版本 " + latest.ifBlank { "可更新" } else ""
+        val tail = "\n基于 DpadTV  ·  github.com/AresCNZJ/DpadTV\n" +
             "免责声明：本应用仅为聚合客户端，不提供、不存储任何音视频内容，所有内容均来自用户自行配置的第三方接口。"
         val span = SpannableString(head + tail)
         if (hasNew) {
             // 版本号后面加红点 + 提示，用警示色强调
-            val start = ("DpadTV v" + BuildConfig.VERSION_NAME).length
+            val start = ("加一 v" + BuildConfig.VERSION_NAME).length
             span.setSpan(
-                ForegroundColorSpan(0xFFEF4444.toInt()),
+                ForegroundColorSpan(Ui.DANGER),
                 start,
                 head.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
             )
         }
         setText(span)
-        setTextColor(0xFF64748B.toInt())
+        setTextColor(Ui.TEXT_FAINT)
         setTextSize(13f)
         setLineSpacing(dp(4).toFloat(), 1f)
         setPadding(0, dp(18), 0, 0)
@@ -1260,32 +1561,411 @@ class MainActivity : Activity() {
      * 请求只发一次（8 秒超时），失败也不影响使用；成功的话已知的新版本标记会保留，
      * 不因后面一次断网就把提示抹掉。
      */
+    private var updateRowValue: TextView? = null
+
+    /** 设置页「应用更新」那行右侧的状态字：检查完就地刷新，不用整页重建 */
+    private fun syncUpdateRow() {
+        updateRowValue?.text = "v" + BuildConfig.VERSION_NAME +
+            if (prefs.latestApk.isNotEmpty()) " · 有新版本可装" else " · 点此检查"
+    }
+
+    /** 订阅源里可能混着直播 m3u，那不是更新清单，剔掉 */
+    private fun updateSubs(): List<String> =
+        prefs.subscriptions().map { it.url }
+            .filter { it.startsWith("http") && !it.contains(".m3u", true) }
+
     private fun maybeCheckUpdate() {
         val now = System.currentTimeMillis()
         // 拿到结果后 30 分钟内不再请求；请求失败（断网/被墙/限流）只等 10 分钟，
         // 免得一次网络抖动就把更新提示压掉半天。
         val gap = if (prefs.updateCheckFailed) 10 * 60_000L else 30 * 60_000L
         if (now - prefs.lastUpdateCheck < gap) return
-        UpdateChecker.check { info ->
+        // 没配更新地址也没服务器 → 没地方问，别白发请求
+        if (prefs.updateManifest.isEmpty() && prefs.serverUrl.isEmpty() &&
+            updateSubs().isEmpty()
+        ) return
+        AppUpdater.check(
+            prefs.updateManifest,
+            updateSubs(),
+            prefs.serverUrl,
+        ) { info ->
             prefs.lastUpdateCheck = now
             prefs.updateCheckFailed = info == null
             if (info == null) return@check
-            if (UpdateChecker.isNewer(info.tag, BuildConfig.VERSION_NAME)) {
-                val firstSeen = prefs.latestTag != info.tag
-                prefs.latestTag = info.tag
-                prefs.latestNotes = info.notes
-                prefs.latestUrl = info.url
-                if (firstSeen) toast("发现新版本 ${info.tag}，首页右上角可查看")
-            } else {
+            if (!info.isNewerThan(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)) {
                 prefs.latestTag = ""
                 prefs.latestNotes = ""
                 prefs.latestUrl = ""
+                prefs.latestApk = ""
+                prefs.latestCode = 0
+                prefs.latestForce = false
+            } else {
+                val tag = info.versionName.ifBlank { "新版本" }
+                val firstSeen = prefs.latestTag != tag
+                prefs.latestTag = tag
+                prefs.latestNotes = info.notes
+                prefs.latestUrl = info.pageUrl
+                prefs.latestApk = info.apkUrl
+                prefs.latestCode = info.versionCode
+                prefs.latestForce = info.isForcedFor(BuildConfig.VERSION_CODE)
+                if (prefs.latestForce && info.apkUrl.isNotBlank()) {
+                    // 强制更新：不弹「稍后」，直接整页拦住
+                    showForceUpdateGate(tag, info.notes, info.apkUrl)
+                } else if (firstSeen) {
+                    toast("发现新版本 $tag，可在设置里一键更新")
+                }
             }
             // 检查是异步的：首页早就画好了，光把 latestTag 写进 prefs 不会自己长出胶囊。
             // 以前只有进一次设置再回来（首页被重建）才看得到提示，现在就地补一次。
             refreshUpdateHints()
+            syncUpdateRow()
         }
     }
+
+    /* ------------------------------------------------------- 应用内更新 */
+
+    /**
+     * 手动检查更新：设置页「应用更新」和页脚版本号都走这里。
+     * 没配更新地址时先让家长填一个（JSON 或 APK 直链），填完立刻重查。
+     */
+    private fun checkUpdateManually() {
+        if (prefs.updateManifest.isEmpty() && prefs.serverUrl.isEmpty() &&
+            updateSubs().isEmpty()
+        ) {
+            toast("还没有可用的更新源：先连上服务器或添加订阅源")
+            return
+        }
+        progress("正在检查更新…")
+        AppUpdater.check(
+            prefs.updateManifest,
+            updateSubs(),
+            prefs.serverUrl,
+        ) { info ->
+            dismissProgress()
+            if (info == null) {
+                toast("没查到更新：订阅源里还没有 update 信息")
+                return@check
+            }
+            if (!info.isNewerThan(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)) {
+                prefs.latestTag = ""
+                prefs.latestNotes = ""
+                prefs.latestUrl = ""
+                prefs.latestApk = ""
+                prefs.latestCode = 0
+                prefs.latestForce = false
+                refreshUpdateHints()
+                syncUpdateRow()
+                toast("已经是最新版本 v" + BuildConfig.VERSION_NAME)
+                return@check
+            }
+            prefs.latestTag = info.versionName.ifBlank { "新版本" }
+            prefs.latestNotes = info.notes
+            prefs.latestUrl = info.pageUrl
+            prefs.latestApk = info.apkUrl
+            prefs.latestCode = info.versionCode
+            prefs.latestForce = info.isForcedFor(BuildConfig.VERSION_CODE)
+            syncUpdateRow()
+            if (prefs.latestForce && info.apkUrl.isNotBlank()) {
+                showForceUpdateGate(prefs.latestTag, info.notes, info.apkUrl)
+            } else {
+                showUpdateDetail()
+            }
+        }
+    }
+
+    /**
+     * 更新源说明：更新信息挂在订阅源上，订阅地址固定，家长不用在电视上填地址。
+     * 想发版时只在订阅 JSON 顶层加一段 update 就行。
+     */
+    private fun askUpdateSource() {
+        val subs = updateSubs().ifEmpty {
+            if (prefs.serverUrl.isNotEmpty()) listOf(prefs.serverUrl.trimEnd('/') + "/yuan")
+            else emptyList()
+        }
+        val body = if (subs.isEmpty()) {
+            "还没有订阅源。先把服务器地址配好，App 会自动去「服务器地址 + /yuan」找更新。"
+        } else {
+            "更新跟随订阅源，地址固定：\n" + subs.joinToString("\n") +
+                "\n\n普通更新（用户可稍后）：\n" +
+                "{\"versionName\":\"1.4.8-mod\",\"versionCode\":113,\"apkUrl\":\"jia.apk\",\"notes\":\"改了什么\"}\n\n" +
+                "强制更新（不装不让用），加 force 或 minVersionCode：\n" +
+                "{\"versionName\":\"1.5.0-mod\",\"versionCode\":120,\"apkUrl\":\"jia.apk\"," +
+                "\"force\":true,\"minVersionCode\":113,\"notes\":\"必须升级的原因\"}\n\n" +
+                "apkUrl 可以只写文件名，和订阅放同一目录即可。"
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("更新源")
+            .setMessage(body)
+            .setPositiveButton("立即检查") { _, _ -> checkUpdateManually() }
+            .setNegativeButton("关闭", null)
+        if (prefs.updateManifest.isNotEmpty()) {
+            // 老版本留下的手填地址会盖住订阅源，这里给一个一键清掉
+            dlg.setNeutralButton("清除手动地址") { _, _ ->
+                prefs.updateManifest = ""
+                toast("已改回跟随订阅源")
+                showSetup()
+            }
+        }
+        dlg.show()
+    }
+
+    /** 下载 + 拉起安装器，全程一个进度框，遥控器不用做第二件事 */
+    private fun startUpdate(apkUrl: String, tag: String) {
+        if (apkUrl.isBlank()) {
+            toast("这个版本没给安装包地址，只能手动下载")
+            return
+        }
+        val bar = android.widget.ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal,
+        ).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        }
+        val pctText = TextView(this).apply {
+            text = "0%"
+            setTextColor(Ui.TEXT)
+            setTextSize(13f)
+            gravity = Gravity.END
+            setPadding(0, dp(8), 0, 0)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(28), dp(20), dp(28), dp(6))
+            addView(TextView(this@MainActivity).apply {
+                text = "正在下载 $tag …"
+                setTextColor(Ui.TEXT)
+                setTextSize(15f)
+            })
+            addView(bar, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10),
+            ).apply { topMargin = dp(16) })
+            addView(pctText)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("更新")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        AppUpdater.download(
+            this,
+            AppUpdater.Info(tag, 0, apkUrl, "", apkUrl),
+            onProgress = { pct ->
+                bar.progress = pct
+                pctText.text = "$pct%"
+            },
+            onDone = { file ->
+                dialog.dismiss()
+                val note = AppUpdater.install(this, file)
+                if (note != null) toast(note)
+            },
+            onError = { msg ->
+                dialog.dismiss()
+                toast("下载失败：$msg")
+            },
+        )
+    }
+    /* ------------------------------------------------- 强制更新拦截 */
+
+    private var forceDialog: Dialog? = null
+    private var forceBar: android.widget.ProgressBar? = null
+    private var forcePct: TextView? = null
+    private var forceMsg: TextView? = null
+    private var forceBtn: Button? = null
+    private var forceDownloading = false
+
+    /**
+     * 已经确认是强制更新（订阅里 force=true，或当前版本低于 minVersionCode）时，
+     * 启动/回前台都先把整页拦住。安装成功后再进来版本号已经对上，自然放行。
+     */
+    private fun maybeShowPendingForceGate() {
+        if (!prefs.latestForce || prefs.latestApk.isBlank()) return
+        val newer = prefs.latestCode > BuildConfig.VERSION_CODE ||
+            UpdateChecker.isNewer(prefs.latestTag, BuildConfig.VERSION_NAME)
+        if (!newer) return
+        showForceUpdateGate(
+            prefs.latestTag.ifBlank { "新版本" },
+            prefs.latestNotes,
+            prefs.latestApk,
+        )
+    }
+
+    /**
+     * 强制更新页：全屏、不可返回、不可点外面关掉。
+     * 只有「立即更新」和「退出应用」两个出口 —— 不装就用不了。
+     */
+    private fun showForceUpdateGate(tag: String, notes: String, apk: String) {
+        if (isFinishing || forceDialog?.isShowing == true) return
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(46), dp(32), dp(46), dp(26))
+            background = Ui.bg(this@MainActivity, Ui.SURFACE, 30, 0, 3, ACCENT)
+        }
+        col.addView(TextView(this).apply {
+            text = "加一 · 应用更新"
+            setTextSize(13f)
+            setTextColor(Ui.TEXT_DIM)
+            gravity = Gravity.CENTER
+        })
+        col.addView(TextView(this).apply {
+            text = "需要更新才能继续使用"
+            setTextSize(30f)
+            setTextColor(ACCENT)
+            gravity = Gravity.CENTER
+            paint.isFakeBoldText = true
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        col.addView(TextView(this).apply {
+            text = "当前 v" + BuildConfig.VERSION_NAME + "   →   最新 v" + tag
+            setTextSize(15f)
+            setTextColor(Ui.TEXT_DIM)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(14))
+        })
+
+        val notesView = TextView(this).apply {
+            text = notes.ifBlank { "这个版本没有提供更新说明。" }
+            setTextSize(14f)
+            setTextColor(Color.parseColor("#cbd5e1"))
+            setLineSpacing(dp(5).toFloat(), 1f)
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        val notesScroll = ScrollView(this).apply {
+            addView(notesView)
+            isVerticalScrollBarEnabled = true
+        }
+        col.addView(notesScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(150),
+        ))
+        // 说明只有两三行时不要把卡片撑出一大块空白：量完文字再收一次高度
+        notesScroll.post {
+            val h = notesView.height.coerceIn(dp(44), dp(150))
+            notesScroll.layoutParams = notesScroll.layoutParams.apply { height = h }
+        }
+
+        val bar = android.widget.ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal,
+        ).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList =
+                android.content.res.ColorStateList.valueOf(0x33FFFFFF)
+            minimumHeight = dp(8)
+            visibility = View.GONE
+        }
+        col.addView(bar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(8),
+        ).apply { topMargin = dp(16) })
+
+        val pct = TextView(this).apply {
+            text = "0%"
+            setTextSize(13f)
+            setTextColor(Ui.TEXT_DIM)
+            gravity = Gravity.END
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        col.addView(pct, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val msg = TextView(this).apply {
+            text = "装好新版后会自动回到首页，观看记录和服务器地址都不会丢。"
+            setTextSize(13f)
+            setTextColor(Ui.TEXT_DIM)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(14))
+        }
+        col.addView(msg)
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val updateBtn = button(if (apk.isBlank()) "暂无安装包" else "立即更新", primary = true) {
+            beginForcedDownload(apk, tag)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(200), dp(50)).apply { rightMargin = dp(14) }
+        }
+        val exitBtn = button("退出应用") {
+            forceDialog?.dismiss()
+            forceDialog = null
+            finish()
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(150), dp(50)) }
+        actions.addView(updateBtn)
+        actions.addView(exitBtn)
+        col.addView(actions)
+
+        val wrap = FrameLayout(this).apply {
+            background = Ui.screenBg()
+            // 760dp 在 1080p 上正好，720p 电视会顶到边，按屏幕宽度收一下
+            val cardW = minOf(dp(760), resources.displayMetrics.widthPixels - dp(64))
+            addView(col, FrameLayout.LayoutParams(
+                cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+            ))
+        }
+
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(wrap)
+            // 返回键、点外部都关不掉：这是强制更新，不是提示
+            setCancelable(false)
+            setOnKeyListener { _, keyCode, _ -> keyCode == KeyEvent.KEYCODE_BACK }
+        }
+        dlg.show()
+        dlg.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        forceDialog = dlg
+        forceBar = bar
+        forcePct = pct
+        forceMsg = msg
+        forceBtn = updateBtn
+        updateBtn.requestFocus()
+    }
+
+    /** 强制更新页里的下载：进度就地更新，失败可以再点一次 */
+    private fun beginForcedDownload(apk: String, tag: String) {
+        if (apk.isBlank()) {
+            forceMsg?.text = "这个版本还没上传安装包，请联系管理员。"
+            return
+        }
+        val bar = forceBar ?: return
+        if (forceDownloading) return
+        forceDownloading = true
+        forceBtn?.isEnabled = false
+        bar.visibility = View.VISIBLE
+        forcePct?.visibility = View.VISIBLE
+        forceMsg?.text = "正在下载，请不要断电…"
+        AppUpdater.download(
+            this,
+            AppUpdater.Info(tag, 0, apk, "", apk),
+            onProgress = { pct ->
+                bar.progress = pct
+                forcePct?.text = "$pct%"
+            },
+            onDone = { file ->
+                forceDownloading = false
+                forceMsg?.text = "下载完成，正在打开安装器…"
+                val note = AppUpdater.install(this, file)
+                if (note != null) {
+                    forceMsg?.text = note
+                    forceBtn?.isEnabled = true
+                }
+            },
+            onError = { e ->
+                forceDownloading = false
+                forceMsg?.text = "下载失败：$e"
+                forceBtn?.isEnabled = true
+            },
+        )
+    }
+
     /* --------------------------------------------------------- 更新提示 */
 
     /** 检测结果回来后，就地刷新首页胶囊与设置页页脚（不重建整页，免得焦点和滚动位置被重置） */
@@ -1310,19 +1990,36 @@ class MainActivity : Activity() {
     private fun updateCapsule(): TextView? {
         if (!prefs.updateBannerEnabled) return null
         val tag = prefs.latestTag
-        if (!UpdateChecker.isNewer(tag, BuildConfig.VERSION_NAME)) return null
-        val unseen = prefs.updateBannerSeen != tag
-        return button(if (unseen) "● 新版本 $tag" else "新版本 $tag") {
-            prefs.updateBannerSeen = tag
+        val hasNew = prefs.latestApk.isNotBlank() ||
+            UpdateChecker.isNewer(tag, BuildConfig.VERSION_NAME)
+        if (!hasNew) return null
+        val label = tag.ifBlank { "新版本" }
+        val unseen = prefs.updateBannerSeen != label
+        return button(if (unseen) "● 新版本 $label" else "新版本 $label") {
+            prefs.updateBannerSeen = label
             showUpdateDetail()
         }.apply {
-            if (!unseen) setTextColor(0xFF94A3B8.toInt())
+            if (!unseen) setTextColor(Ui.TEXT_DIM)
         }
     }
 
+    /**
+     * 更新详情：左边更新说明、右边扫码兜底、主按钮直接在电视上装。
+     * 以前这个弹窗只有「知道了」，等于让用户自己去 GitHub 找安装包 —— 电视上根本做不到。
+     */
     private fun showUpdateDetail() {
+        // 强制更新不走这个可选弹窗：直接上整页拦截
+        if (prefs.latestForce && prefs.latestApk.isNotBlank()) {
+            showForceUpdateGate(
+                prefs.latestTag.ifBlank { "新版本" },
+                prefs.latestNotes,
+                prefs.latestApk,
+            )
+            return
+        }
         val notes = prefs.latestNotes.ifEmpty { "（这个版本没有提供更新说明）" }
-        val url = prefs.latestUrl.ifEmpty { "https://github.com/AresCNZJ/DpadTV/releases" }
+        val url = prefs.latestUrl.ifEmpty { prefs.latestApk }
+        val canInstall = prefs.latestApk.isNotBlank()
 
         // 左栏：更新说明，内容长时可滚动
         val notesView = TextView(this).apply {
@@ -1355,14 +2052,14 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             addView(qrCard, LinearLayout.LayoutParams(dp(196), dp(196)))
             addView(TextView(this@MainActivity).apply {
-                setText("扫码下载")
+                setText(if (canInstall) "也可以扫码下" else "扫码下载")
                 setTextColor(Color.parseColor("#94a3b8"))
                 setTextSize(13f)
                 setPadding(0, dp(12), 0, 0)
             })
-            addView(TextView(this@MainActivity).apply {
+            if (url.isNotBlank()) addView(TextView(this@MainActivity).apply {
                 setText(url)
-                setTextColor(0xFF38BDF8.toInt())
+                setTextColor(Ui.ACCENT)
                 setTextSize(11f)
                 setPadding(0, dp(6), 0, 0)
             })
@@ -1375,11 +2072,18 @@ class MainActivity : Activity() {
             addView(right)
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("新版本 " + prefs.latestTag + "（当前 " + BuildConfig.VERSION_NAME + "）")
+        val builder = AlertDialog.Builder(this)
+            .setTitle("新版本 " + prefs.latestTag.ifBlank { "更新" } +
+                "（当前 " + BuildConfig.VERSION_NAME + "）")
             .setView(row)
-            .setPositiveButton("知道了") { _, _ -> showRecommend() }
-            .show()
+        if (canInstall) {
+            builder.setPositiveButton("下载并安装") { _, _ ->
+                startUpdate(prefs.latestApk, prefs.latestTag.ifBlank { "新版本" })
+            }.setNeutralButton("稍后") { _, _ -> }
+        } else {
+            builder.setPositiveButton("知道了") { _, _ -> showRecommend() }
+        }
+        builder.show()
     }
 
     /** 把任意文本渲染成二维码位图（复用 ZXing） */
@@ -1469,7 +2173,12 @@ class MainActivity : Activity() {
     private fun showClearPlaybackCache() {
         val bytes = PlaybackCache.sizeBytes(this)
         val mb = bytes / 1024.0 / 1024.0
-        val text = String.format(java.util.Locale.US, "当前占用 %.1f MB\n上限 2 GB，超出后自动淘汰最久未用的片段。", mb)
+        val limit = PlaybackCache.limitLabel(prefs.cacheLimitMb)
+        val text = String.format(
+            java.util.Locale.US,
+            "当前占用 %.1f MB\n上限 %s，超出后自动淘汰最久未看的片段；两天内没再看过的视频缓存会自动清理。",
+            mb, limit,
+        )
         AlertDialog.Builder(this)
             .setTitle("播放缓存")
             .setMessage(text)
@@ -1519,7 +2228,7 @@ class MainActivity : Activity() {
         val diskMb = PlaybackCache.sizeBytes(this) / 1024.0 / 1024.0
         val diskText = String.format(java.util.Locale.US, "%.1f MB", diskMb)
         val msg = "图片缓存：$imgs 张\n观看历史：$hist 条\n搜索记录：$search 条\n" +
-            "播放进度：$progress 条\n播放缓存（磁盘）：$diskText\n\n片源配置、直播源和服务器设置不会被清除。"
+            "播放进度：$progress 条\n播放缓存（磁盘）：$diskText\n\n片源配置和服务器设置不会被清除。"
         AlertDialog.Builder(this)
             .setTitle("清理缓存")
             .setMessage(msg)
@@ -1557,12 +2266,7 @@ class MainActivity : Activity() {
             else -> "自动"
         }
 
-        fun cacheLabel(): String = when (prefs.cacheLimitMb) {
-            512 -> "512 MB"
-            1024 -> "1 GB"
-            4096 -> "4 GB"
-            else -> "2 GB"
-        }
+        fun cacheLabel(): String = PlaybackCache.limitLabel(prefs.cacheLimitMb)
 
         val col = screen(padH = 48, padV = 22)
         col.addView(topBar("播放设置", back = { showSetup() }))
@@ -1617,15 +2321,16 @@ class MainActivity : Activity() {
         })
         c.addView(divider())
         c.addView(settingRow("播放缓存上限", cacheLabel()) {
-            val options = listOf(512, 1024, 2048, 4096)
+            val options = PlaybackCache.LIMIT_OPTIONS_MB
+            val labels = options.map { PlaybackCache.limitLabel(it) }
             chooseOption(
                 "播放缓存上限",
-                listOf("512 MB", "1 GB", "2 GB", "4 GB"),
-                options.indexOf(prefs.cacheLimitMb).coerceAtLeast(2),
+                labels,
+                options.indexOf(prefs.cacheLimitMb).coerceAtLeast(0),
             ) { i ->
                 prefs.cacheLimitMb = options[i]
                 PlaybackCache.recreate(this)
-                toast("已设为 ${listOf("512 MB", "1 GB", "2 GB", "4 GB")[i]}，下次播放生效")
+                toast("已设为 ${labels[i]}，下次播放生效")
                 showPlaySettings()
             }
         })
@@ -1655,7 +2360,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(2), 0, 0)
         })
         col.addView(TextView(this).apply {
-            setText(prefs.serverUrl)
+            setText(if (prefs.serverUrl.isEmpty()) "本地模式 · 未配置服务器" else "已连接 " + prefs.serverUrl)
             setTextSize(13f)
             setTextColor(Ui.TEXT_FAINT)
             setPadding(0, dp(4), 0, dp(2))
@@ -1670,10 +2375,10 @@ class MainActivity : Activity() {
             "$enabledCount/${sources.size} 个启用",
         ) { showSources() })
         content.addView(divider())
-        content.addView(settingRow("直播源", "${prefs.liveUrls().size} 个") {
-            liveChannels = emptyList()
-            showLive()
-        })
+        content.addView(settingRow(
+            "订阅源管理",
+            "${prefs.subscriptions().count { it.enabled }}/${prefs.subscriptions().size} 个启用",
+        ) { showSubscriptions() })
         col.addView(content)
 
         col.addView(sectionLabel("播放"))
@@ -1683,8 +2388,6 @@ class MainActivity : Activity() {
 
         col.addView(sectionLabel("界面"))
         val interfaceCard = card()
-        interfaceCard.addView(settingRow("首页按钮排序") { showHomeBarSettings() })
-        interfaceCard.addView(divider())
         interfaceCard.addView(settingRow(
             "首页更新提示",
             if (prefs.updateBannerEnabled) "开" else "关",
@@ -1692,11 +2395,72 @@ class MainActivity : Activity() {
             prefs.updateBannerEnabled = !prefs.updateBannerEnabled
             showSetup()
         })
+        interfaceCard.addView(divider())
+        interfaceCard.addView(settingRow(
+            "按键音",
+            if (prefs.soundEffects) "开 · 移动轻响、确认叮声" else "关",
+        ) {
+            prefs.soundEffects = !prefs.soundEffects
+            UiSound.enabled = prefs.soundEffects
+            if (prefs.soundEffects) UiSound.ok()
+            toast(if (prefs.soundEffects) "按键音已打开" else "按键音已关闭")
+            showSetup()
+        })
+        interfaceCard.addView(divider())
+        interfaceCard.addView(settingRow(
+            "看动画问答",
+            if (prefs.quizEnabled) "开 · 每集 2 分钟后出现" else "关",
+        ) {
+            prefs.quizEnabled = !prefs.quizEnabled
+            toast(if (prefs.quizEnabled) "看动画问答已打开" else "看动画问答已关闭")
+            showSetup()
+        })
         col.addView(interfaceCard)
+
+        // 观看时长单独一组：这是家长要管的事，跟「界面开关」放一起容易被顺手点掉
+        col.addView(sectionLabel("家长"))
+        col.addView(card().apply {
+            addView(settingRow(
+                "观看时长",
+                prefs.todayWatchMs().let { ms ->
+                    val m = (ms / 60_000L).toInt()
+                    val limit = prefs.dailyLimitMinutes
+                    "今天 $m 分钟" + if (limit > 0) " · 上限 $limit 分钟" else " · 不限"
+                },
+            ) { showWatchTime() })
+        })
+
+        col.addView(sectionLabel("同步"))
+        val syncCard = card()
+        syncCard.addView(settingRow(
+            "NAS 数据同步",
+            if (prefs.nasUrl.isEmpty()) "未配置" else {
+                val t = prefs.nasLastSync
+                if (t == 0L) "已配置 · 未同步" else "已配置 · " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(t))
+            },
+        ) { showNasSync() })
+        col.addView(syncCard)
 
         col.addView(sectionLabel("服务器"))
         val server = card()
-        server.addView(settingRow("服务器地址", prefs.serverUrl) { showServerSettings() })
+        server.addView(settingRow(
+            "服务器地址",
+            if (prefs.serverUrl.isEmpty()) "未配置（可选）" else prefs.serverUrl,
+        ) { showServerSettings() })
+        server.addView(divider())
+        // 电视上装一次太麻烦（U 盘/电视管家/扫码），所以更新必须能在应用里一键完成
+        val updateRow = settingRow(
+            "应用更新",
+            "v" + BuildConfig.VERSION_NAME +
+                if (prefs.latestApk.isNotEmpty()) " · 有新版本可装" else " · 点此检查",
+        ) { checkUpdateManually() }
+        updateRowValue = updateRow.getChildAt(1) as? TextView
+        server.addView(updateRow)
+        server.addView(divider())
+        server.addView(settingRow(
+            "更新源",
+            prefs.updateManifest.ifEmpty { "跟随订阅源" },
+        ) { askUpdateSource() })
         server.addView(divider())
         server.addView(settingRow("清理缓存", cacheSummary()) { showClearCache() })
         col.addView(server)
@@ -1734,12 +2498,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(48), dp(22), dp(48), dp(22))
         }
-        // 首次启动时没有「上一页」可回：直接退出应用，而不是原地重绘同一个页面
-        val backFromServer: () -> Unit = {
-            if (prefs.serverUrl.isEmpty()) finish() else showSetup()
-        }
-        col.addView(topBar("服务器设置", back = backFromServer))
-        col.addView(hintText("填写 LibreTV 服务端的地址与访问密码"))
+        col.addView(topBar("服务器设置", back = { showSetup() }))
+        col.addView(hintText("服务器为可选项：留空即本地模式，仍可用订阅源/片源；填了可用豆瓣推荐、更新检测等在线功能"))
 
         // 输入框的 hint 依赖 BuildConfig.DEFAULT_URL，开源版里它是空的 ——
         // 所以字段名必须显式写在框上方，不能指望占位文字。
@@ -1762,47 +2522,312 @@ class MainActivity : Activity() {
         col.addView(statusLine)
 
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        bar.addView(button("连接并登录", primary = true) {
-            val url = urlField.text.toString().trim()
+        // 保存：不要求连通，地址可留空（本地模式）。这是改造后的主操作。
+        bar.addView(button("保存", primary = true) {
+            val url = Api.normalizeBase(urlField.text.toString())
+            val pwd = pwdField.text.toString()
+            prefs.serverUrl = url
+            prefs.password = pwd
+            if (url.isEmpty()) {
+                api = Api("")
+                imageLoader = ImageLoader(api, coverDiskDir())
+                toast("已保存：本地模式（未配置服务器）")
+                showSetup()
+            } else {
+                api = Api(url)
+                api.restoreCookie(prefs.cookie)
+                imageLoader = ImageLoader(api, coverDiskDir())
+                toast("服务器已保存：$url")
+                showSetup()
+            }
+        })
+        // 测试连接：可选动作，验证并顺手登录、拉取服务端下发的片源
+        bar.addView(button("测试连接") {
+            val url = Api.normalizeBase(urlField.text.toString())
             val pwd = pwdField.text.toString()
             if (url.isEmpty()) {
-                toast("请填服务器地址")
+                toast("请先填服务器地址再测试")
                 return@button
             }
-            api = Api(url)
-            api.restoreCookie(prefs.cookie)
-            imageLoader = ImageLoader(api)
+            prefs.serverUrl = url
+            prefs.password = pwd
+            val testApi = Api(url)
+            testApi.restoreCookie(prefs.cookie)
             runApi("正在连接…", {
-                val st = api.status()
+                val st = testApi.status()
                 val verified = if (st.passwordRequired && !st.verified) {
-                    api.login(pwd).verified
+                    testApi.login(pwd).verified
                 } else {
                     st.verified
                 }
-                Triple(st, verified, pwd)
-            }, { (st, verified, pw) ->
-                prefs.serverUrl = url
-                prefs.password = pw
-                api.currentCookie()?.let { prefs.cookie = it }
-                toast(if (verified) "已连接 v${st.version}" else "已连接，但登录未生效")
+                Triple(st, verified, testApi)
+            }, { (st, verified, a) ->
+                api = a
+                imageLoader = ImageLoader(api, coverDiskDir())
+                a.currentCookie()?.let { prefs.cookie = it }
                 seedFromServer(st)
+                toast(if (verified) "连接成功 v${st.version}" else "已连通，但登录未生效")
                 showSetup()
             })
         })
-        bar.addView(button("返回") {
-            // 改了没提交也要存下来，避免白填
-            if (urlField.text.toString().trim().isNotEmpty()) {
-                prefs.serverUrl = urlField.text.toString().trim()
-            }
-            if (pwdField.text.toString().isNotEmpty()) {
-                prefs.password = pwdField.text.toString()
-            }
-            showSetup()
-        })
+        bar.addView(button("返回") { showSetup() })
         col.addView(hScroll(bar))
 
         setScreen(ScrollView(this).apply { addView(col) })
         urlField.requestFocus()
+    }
+
+    /* --------------------------------------------------------- 订阅源管理（改造新增） */
+
+    /** 订阅源：可持续管理的订阅地址，刷新即增量合并进片源/直播源，不需要每次重新粘贴。 */
+    private fun showSubscriptions() {
+        currentScreen = "subscriptions"
+        val subs = prefs.subscriptions()
+        val col = screen(padH = 40, padV = 20)
+        col.addView(topBar("订阅源管理", back = { showSetup() },
+            tail = "${subs.count { it.enabled }}/${subs.size} 启用"))
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bar.addView(button("添加订阅", primary = true) { addSubscriptionDialog() })
+        bar.addView(button("刷新全部") { refreshAllSubscriptions() })
+        col.addView(hScroll(bar))
+        col.addView(hintText("订阅地址返回 sources.json / SourceList / 网页导出 JSON；刷新后按地址增量合并，不会重复"))
+
+        if (subs.isEmpty()) {
+            col.addView(card().apply {
+                setPadding(dp(24), dp(20), dp(24), dp(20))
+                addView(TextView(this@MainActivity).apply {
+                    text = "还没有订阅源\n添加后可在电视上一键刷新，自动更新片源"
+                    setTextColor(Ui.TEXT_DIM); setTextSize(14f); setLineSpacing(dp(4).toFloat(), 1f)
+                })
+            })
+        } else {
+            val listView = newList(dividers = false)
+            listView.adapter = object : BaseAdapter() {
+                override fun getCount() = subs.size
+                override fun getItem(position: Int): Any = subs[position]
+                override fun getItemId(position: Int): Long = position.toLong()
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val wrap = (convertView as? LinearLayout) ?: LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL; setPadding(dp(3), dp(3), dp(3), dp(3))
+                    }
+                    wrap.removeAllViews()
+                    wrap.addView(subscriptionRow(subs[position]))
+                    return wrap
+                }
+            }
+            listView.setOnItemClickListener { _, _, position, _ -> subscriptionActions(subs[position]) }
+            col.addView(listView, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        setScreen(col)
+    }
+
+    private fun subscriptionRow(s: Subscription): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        background = Ui.bg(this@MainActivity, Ui.SURFACE, Ui.R_CARD, 0, 1, Ui.STROKE)
+        alpha = if (s.enabled) 1f else 0.5f
+        val texts = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this@MainActivity).apply {
+            text = s.label + if (s.enabled) "" else "（已停用）"
+            setTextColor(TEXT_COLOR); setTextSize(17f)
+            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        texts.addView(TextView(this@MainActivity).apply {
+            text = s.url
+            setTextColor(Ui.TEXT_FAINT); setTextSize(12f)
+            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        })
+        val detail = when {
+            s.lastError.isNotEmpty() -> "上次失败：${s.lastError}"
+            s.lastSyncAt > 0 -> "上次刷新 " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(s.lastSyncAt)) + " · ${s.lastCount} 条"
+            else -> "尚未刷新"
+        }
+        texts.addView(TextView(this@MainActivity).apply {
+            text = detail
+            setTextColor(if (s.lastError.isNotEmpty()) Ui.DANGER else Ui.TEXT_DIM)
+            setTextSize(12f); setPadding(0, dp(3), 0, 0)
+            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    private fun subscriptionActions(s: Subscription) {
+        val actions = arrayOf("立即刷新", "修改名称", if (s.enabled) "停用" else "启用", "删除订阅")
+        AlertDialog.Builder(this)
+            .setTitle(s.label)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> refreshSubscription(s)
+                    1 -> inputPage("修改订阅名称", "给这个订阅起个好记的名字", s.name,
+                        backTo = { showSubscriptions() }) { v ->
+                        prefs.updateSubscription(s.url) { it.copy(name = v) }
+                        toast("已改名"); showSubscriptions()
+                    }
+                    2 -> {
+                        prefs.updateSubscription(s.url) { it.copy(enabled = !it.enabled) }
+                        showSubscriptions()
+                    }
+                    3 -> AlertDialog.Builder(this)
+                        .setTitle("删除订阅源？").setMessage("只删除订阅本身，已导入的片源会保留")
+                        .setPositiveButton("删除") { _, _ ->
+                            prefs.saveSubscriptions(prefs.subscriptions().filterNot { it.url == s.url })
+                            toast("已删除"); showSubscriptions()
+                        }.setNegativeButton("取消", null).show()
+                }
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun addSubscriptionDialog() {
+        inputPage("添加订阅源", "https://example.com/sources.json", backTo = { showSubscriptions() }) { url ->
+            if (url.isEmpty()) { toast("请填订阅地址"); return@inputPage }
+            val added = prefs.addSubscriptions(listOf(Subscription(url)))
+            if (added == 0) { toast("这个订阅已存在") } else { toast("已添加，正在刷新…") }
+            showSubscriptions()
+            prefs.subscriptions().firstOrNull { it.url == url }?.let { refreshSubscription(it) }
+        }
+    }
+
+    private fun refreshAllSubscriptions() {
+        val enabled = prefs.subscriptions().filter { it.enabled }
+        if (enabled.isEmpty()) { toast("没有启用的订阅源"); return }
+        var done = 0
+        enabled.forEach { sub ->
+            // 依次刷新，各自更新状态；全部结束后重建列表
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val pair = if (prefs.serverUrl.isNotEmpty()) api.importSubscription(sub.url)
+                                   else api.fetchSubscriptionDirect(sub.url)
+                        mergeSubscriptionResult(pair.first, pair.second)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    result.fold(
+                        onSuccess = { count ->
+                            prefs.updateSubscription(sub.url) {
+                                it.copy(lastSyncAt = System.currentTimeMillis(), lastCount = count, lastError = "")
+                            }
+                        },
+                        onFailure = { e ->
+                            prefs.updateSubscription(sub.url) {
+                                it.copy(lastError = e.message ?: e.javaClass.simpleName)
+                            }
+                        },
+                    )
+                    done++
+                    if (done == enabled.size) { toast("已刷新 ${enabled.size} 个订阅"); showSubscriptions() }
+                }
+            }
+        }
+    }
+
+    private fun refreshSubscription(s: Subscription) {
+        runApi("正在刷新订阅…", {
+            val pair = if (prefs.serverUrl.isNotEmpty()) api.importSubscription(s.url)
+                       else api.fetchSubscriptionDirect(s.url)
+            mergeSubscriptionResult(pair.first, pair.second)
+        }, { count ->
+            prefs.updateSubscription(s.url) {
+                it.copy(lastSyncAt = System.currentTimeMillis(), lastCount = count, lastError = "")
+            }
+            toast("刷新完成：${count} 条，已合并进片源")
+            showSubscriptions()
+        })
+    }
+
+    /** 把订阅解析结果合并进本地片源，返回片源数（直播功能已移除，订阅里附带的直播源直接忽略） */
+    private fun mergeSubscriptionResult(sources: List<SourceConfig>, lives: List<LiveSource>): Int {
+        prefs.addSources(sources)
+        return sources.size
+    }
+
+    /* --------------------------------------------------------- NAS 同步（改造新增） */
+
+    private fun nasClient(): NasSync = NasSync(prefs.nasUrl, prefs.nasUser, prefs.nasPassword, prefs.nasRemotePath)
+
+    private fun showNasSync() {
+        currentScreen = "nassync"
+        val col = screen(padH = 40, padV = 18)
+        col.addView(topBar("NAS 数据同步", back = { showSetup() }))
+        col.addView(hintText("用 WebDAV 把片源/订阅/收藏/观看历史/进度同步到你自己的 NAS（群晖/威联通/绿联等均支持）"))
+
+        col.addView(sectionLabel("WebDAV 地址（含端口，如 http://192.168.1.10:5000）"))
+        val urlField = field("http://192.168.1.10:5000", prefs.nasUrl)
+        col.addView(urlField)
+        col.addView(sectionLabel("账号"))
+        val userField = field("NAS 用户名", prefs.nasUser)
+        col.addView(userField)
+        col.addView(sectionLabel("密码"))
+        val passField = field("NAS 密码", prefs.nasPassword, password = true)
+        col.addView(passField)
+        col.addView(sectionLabel("远程文件路径"))
+        val pathField = field("/dpadtv/sync.json", prefs.nasRemotePath)
+        col.addView(pathField)
+
+        val bar1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bar1.addView(button("保存配置", primary = true) {
+            prefs.nasUrl = urlField.text.toString().trim().trimEnd('/')
+            prefs.nasUser = userField.text.toString().trim()
+            prefs.nasPassword = passField.text.toString()
+            prefs.nasRemotePath = pathField.text.toString().trim()
+            toast("NAS 配置已保存")
+        })
+        bar1.addView(button("测试连接") { testNasConnection() })
+        col.addView(hScroll(bar1))
+
+        col.addView(sectionLabel("同步操作"))
+        val bar2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bar2.addView(button("上传到 NAS", primary = true) { nasUpload() })
+        bar2.addView(button("从 NAS 恢复") { nasDownloadDialog() })
+        col.addView(hScroll(bar2))
+        col.addView(hintText("上传=把本机数据快照写到 NAS；恢复=把 NAS 快照拉回来。合并会保留两边数据，覆盖以 NAS 为准。"))
+
+        setScreen(ScrollView(this).apply { addView(col) })
+    }
+
+    private fun nasGuard(): Boolean {
+        if (prefs.nasUrl.isEmpty()) { toast("请先填 NAS 地址并保存配置"); return false }
+        return true
+    }
+
+    private fun testNasConnection() {
+        if (!nasGuard()) return
+        runApi("正在测试 NAS…", { nasClient().test() }, { msg -> toast(msg) })
+    }
+
+    private fun nasUpload() {
+        if (!nasGuard()) return
+        runApi("正在上传到 NAS…", {
+            val snap = prefs.exportSnapshot()
+            nasClient().upload(snap)
+            prefs.nasLastSync = System.currentTimeMillis()
+            "ok"
+        }, { toast("已上传快照到 NAS") })
+    }
+
+    private fun nasDownloadDialog() {
+        if (!nasGuard()) return
+        AlertDialog.Builder(this)
+            .setTitle("从 NAS 恢复数据")
+            .setMessage("合并：保留两边、冲突取较新；覆盖：清空本机，完全以 NAS 快照为准。")
+            .setPositiveButton("合并") { _, _ -> nasDownload(false) }
+            .setNegativeButton("覆盖") { _, _ -> nasDownload(true) }
+            .setNeutralButton("取消", null)
+            .show()
+    }
+
+    private fun nasDownload(replace: Boolean) {
+        runApi("正在从 NAS 读取…", {
+            val snap = nasClient().download()
+                ?: throw IllegalStateException("NAS 上还没有快照文件，请先上传一次")
+            val summary = prefs.importSnapshot(snap, replace)
+            summary
+        }, { summary ->
+            toast("恢复完成：$summary")
+            showSetup()
+        })
     }
 
     /* ------------------------------------------------------------- 片源管理 */
@@ -1841,6 +2866,7 @@ class MainActivity : Activity() {
         // 平时不用、误按代价大，收进「更多」菜单，避免顶部又变回一排等权按钮
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bar.addView(button("添加片源", primary = true) { showAddSource() })
+        bar.addView(button("订阅源") { showSubscriptions() })
         bar.addView(button("全部测试") { runAllSourceTests() })
         bar.addView(button("更多") { sourceBulkActions() })
         col.addView(hScroll(bar))
@@ -1896,12 +2922,6 @@ class MainActivity : Activity() {
             sourcesList = listView
             sourcesAdapter = listView.adapter as BaseAdapter
         }
-
-        // 直播源是另一套数据（M3U 订阅），原先混在片源列表末尾，容易被当成「第 N 个片源」，
-        // 而且片源一多就被挤到屏幕外。独立成一行，位置固定、语义也清楚。
-        col.addView(card().apply {
-            addView(settingRow("直播源", "${prefs.liveUrls().size} 个订阅") { showLive() })
-        })
 
         val focusRow = pendingSourceFocus
         pendingSourceFocus = null
@@ -2542,13 +3562,6 @@ class MainActivity : Activity() {
             val list = api.parseSourceList(text)
             if (list.isEmpty()) throw IllegalArgumentException("no sources")
             prefs.addSources(list)
-            val live = api.parseLiveFromExport(text)
-            if (live.isNotEmpty()) {
-                val cur = prefs.liveUrls()
-                live.forEach { if (!cur.contains(it)) cur.add(it) }
-                prefs.saveLiveUrls(cur)
-                if (prefs.activeLiveUrl.isEmpty()) prefs.activeLiveUrl = cur.first()
-            }
             list.size
         }
         qrServer = if (server.start()) server else null
@@ -2613,48 +3626,18 @@ class MainActivity : Activity() {
     private fun importServerConfig() {
         runApi("读取服务器配置…", {
             val st = api.status()
-            // 订阅里通常同时带片源和直播源，一起取回来
-            val pairs = st.defaultSubscriptions.map { u ->
-                runCatching { api.importSubscription(u) }
-                    .getOrDefault(emptyList<SourceConfig>() to emptyList())
+            val subs = st.defaultSubscriptions.flatMap { u ->
+                runCatching { api.importSubscription(u).first }.getOrDefault(emptyList())
             }
-            val subs = pairs.flatMap { it.first }
-            // 直播源有两个来源：服务端直接配的 DEFAULT_LIVE_SOURCES + 订阅文件里的 liveSources
-            val subLives = pairs.flatMap { it.second }
-            val serverLives = st.defaultLiveSources.map { LiveSource("", it) }
-            Triple(st, subs, (serverLives + subLives).distinctBy { it.url })
-        }, { (st, subs, lives) ->
+            Triple(st, subs, st.defaultSubscriptions.size)
+        }, { (st, subs, _) ->
             val all = st.defaultSources + subs
             val added = if (all.isEmpty()) 0 else prefs.addSources(all)
-
-            var liveAdded = 0
-            if (lives.isNotEmpty()) {
-                val cur = prefs.liveSources()
-                lives.forEach { src ->
-                    val idx = cur.indexOfFirst { it.url == src.url }
-                    when {
-                        idx < 0 -> {
-                            cur.add(src)
-                            liveAdded++
-                        }
-                        // 老数据只存了地址：这次拿到了名字就补上，不然界面上永远是一串链接
-                        cur[idx].name.isEmpty() && src.name.isNotEmpty() -> cur[idx] = src
-                    }
-                }
-                prefs.saveLiveSources(cur)
-                if (prefs.activeLiveUrl.isEmpty()) prefs.activeLiveUrl = cur.firstOrNull()?.url.orEmpty()
-            }
-
-            if (all.isEmpty() && lives.isEmpty()) {
-                toast("服务器没配 DEFAULT_SOURCES / DEFAULT_SUBSCRIPTIONS / DEFAULT_LIVE_SOURCES")
+            if (all.isEmpty()) {
+                toast("服务器没配 DEFAULT_SOURCES / DEFAULT_SUBSCRIPTIONS")
                 return@runApi
             }
-            val parts = mutableListOf<String>()
-            if (all.isNotEmpty()) parts.add("片源 ${all.size} 个（新增 $added）")
-            if (lives.isNotEmpty()) parts.add("直播源 ${lives.size} 个（新增 $liveAdded）")
-            toast(parts.joinToString("，"))
-            liveChannels = emptyList()
-            liveChannelSource = ""
+            toast("片源 ${all.size} 个（新增 $added）")
             showSources()
         })
     }
@@ -2736,6 +3719,27 @@ class MainActivity : Activity() {
 
         val grid = posterGrid(6).apply { setPadding(0, dp(12), 0, 0) }
         grid.adapter = resultsAdapter()
+        var resultSel: View? = null
+        grid.setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long,
+            ) {
+                if (resultSel != null && resultSel !== view) highlightPosterCell(resultSel, false)
+                resultSel = view
+                highlightPosterCell(view, grid.hasFocus())
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {
+                highlightPosterCell(resultSel, false)
+                resultSel = null
+            }
+        })
+        grid.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus && grid.selectedItemPosition == android.widget.AdapterView.INVALID_POSITION &&
+                grid.count > 0
+            ) grid.setSelection(0)
+            highlightPosterCell(resultSel, hasFocus)
+        }
         grid.setOnItemClickListener { _, _, pos, _ ->
             resultGroups.getOrNull(pos)?.let { openDetail(it.second.first()) }
         }
@@ -2823,6 +3827,12 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        // 搜索页是从首页进来的二级页，必须有一个看得见的返回键。
+        // 只靠系统返回键时，光标还在输入框里，第一次返回会被输入法吃掉，家长会以为退不出去。
+        header.addView(button("返回") { showRecommend() },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44),
+            ).apply { rightMargin = dp(14) })
         header.addView(brandRow(false), LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val enabledSources = prefs.sources().count { it.enabled }
@@ -2879,7 +3889,9 @@ class MainActivity : Activity() {
         col.addView(sectionLabel("最近搜索"))
         val history = prefs.searchHistory()
         if (history.isEmpty()) {
-            col.addView(hintText("还没有搜索记录。输入片名按搜索，或点上面的热门词。"))
+            col.addView(hintText(if (prefs.serverUrl.isEmpty())
+                "本地模式：输入片名即可用已导入的片源搜索。想要首页海报墙/在线点播，去「设置 → 服务器地址」填 LibreTV 服务地址。"
+            else "还没有搜索记录。输入片名按搜索，或点上面的热门词。"))
         } else {
             // 清空历史是低频且不可撤销的操作，放在列表最后一行，
             // 不跟「搜索」抢主操作位（原先是搜索框旁边的一个按钮）
@@ -2942,14 +3954,20 @@ class MainActivity : Activity() {
                 toast("暂无「可用且有结果」的源，本次仍搜全部 ${sources.size} 个启用源")
             }
         }
+        val localMode = prefs.serverUrl.isEmpty()
         runApi("正在搜索「$kw」（${sources.size} 个源，可能需要几秒）…", {
-            val first = api.search(kw, sources)
-            // 兜底：豆瓣条目常带「（2023）」「：副标题」这类噪声，采集站匹配不到时再试一次干净片名
-            if (first.items.isNotEmpty()) {
-                first
+            if (localMode) {
+                // 无服务器：直连采集站搜索，不需要 LibreTV 服务端
+                api.localSearch(kw, sources)
             } else {
-                val cleaned = cleanKeyword(kw)
-                if (cleaned.isNotEmpty() && cleaned != kw) api.search(cleaned, sources) else first
+                val first = api.search(kw, sources)
+                // 兜底：豆瓣条目常带「（2023）」「：副标题」这类噪声，采集站匹配不到时再试一次干净片名
+                if (first.items.isNotEmpty()) {
+                    first
+                } else {
+                    val cleaned = cleanKeyword(kw)
+                    if (cleaned.isNotEmpty() && cleaned != kw) api.search(cleaned, sources) else first
+                }
             }
         }, { result ->
             prefs.addSearchHistory(kw)
@@ -3006,7 +4024,10 @@ class MainActivity : Activity() {
         job?.cancel()
         job = scope.launch {
             try {
-                val detail = withContext(Dispatchers.IO) { api.detail(item.vodId, source) }
+                val detail = withContext(Dispatchers.IO) {
+                    if (prefs.serverUrl.isEmpty()) api.localDetail(item.vodId, source)
+                    else api.detail(item.vodId, source)
+                }
                 // 用户可能已经按返回或换了来源（data class 的相等性刚好够用）
                 if (currentScreen != "detail" || openItem != item) return@launch
                 if (detail.episodes.isEmpty()) {
@@ -3017,6 +4038,8 @@ class MainActivity : Activity() {
                     detailState = ""
                     showDetail(item, detail)
                 }
+            } catch (e: CancellationException) {
+                return@launch
             } catch (e: Exception) {
                 if (currentScreen != "detail" || openItem != item) return@launch
                 detailState = "error"
@@ -3251,7 +4274,7 @@ class MainActivity : Activity() {
                 tv.setTextColor(if (watched) Ui.TEXT_FAINT else TEXT_COLOR)
                 tv.background = Ui.bg(
                     this@MainActivity,
-                    if (watched) 0xFF10161F.toInt() else Ui.SURFACE,
+                    if (watched) 0xFF1F165C.toInt() else Ui.SURFACE,
                     Ui.R_BTN,
                 )
                 return box
@@ -3313,8 +4336,12 @@ class MainActivity : Activity() {
     }
 
     /** 单集播放（直播频道、观看历史都用这个） */
-    private fun play(url: String, title: String, isLive: Boolean = false) =
-        playFromList(listOf(url), 0, title, isLive = isLive)
+    private fun play(
+        url: String,
+        title: String,
+        isLive: Boolean = false,
+        cover: String = "",
+    ) = playFromList(listOf(url), 0, title, cover = cover, isLive = isLive)
 
     /**
      * 直播：把整个频道列表交给播放器，而不是只传当前这一个。
@@ -3554,8 +4581,8 @@ class MainActivity : Activity() {
     private fun liveRowLabel(c: Channel): CharSequence {
         val fav = prefs.isFavorite(c.url)
         val color = when (liveProbeResult[c.url]) {
-            true -> 0xFF22C55E.toInt()
-            false -> 0xFFEF4444.toInt()
+            true -> Ui.OK
+            false -> Ui.DANGER
             null -> 0
         }
         val text = "${c.group}  ·  ${c.name}"
@@ -3568,7 +4595,7 @@ class MainActivity : Activity() {
             sp.setSpan(ForegroundColorSpan(color), dotIndex, dotIndex + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         if (fav) {
-            sp.setSpan(ForegroundColorSpan(0xFFFBBF24.toInt()), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sp.setSpan(ForegroundColorSpan(Ui.SUN), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         return sp
     }
@@ -3728,20 +4755,36 @@ class MainActivity : Activity() {
             override fun getItem(position: Int): Any = items2[position]
             override fun getItemId(position: Int) = position.toLong()
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val holder = (convertView?.tag as? PosterHolder) ?: buildPoster()
+                val holder = (convertView?.tag as? HistoryHolder) ?: buildHistoryCard()
                 val h = items2[position]
-                bindPoster(
-                    holder,
-                    h.cover,
-                    h.title,
-                    meta = formatTime(h.positionMs) + " / " + formatTime(h.durationMs),
-                )
+                bindHistoryCard(holder, h)
                 holder.cell.setOnClickListener { play(h.playUrl, h.title) }
                 return holder.cell
             }
         }
         grid.setOnItemClickListener { _, _, pos, _ ->
             items2.getOrNull(pos)?.let { play(it.playUrl, it.title) }
+        }
+        var histSel: View? = null
+        grid.setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long,
+            ) {
+                if (histSel != null && histSel !== view) highlightPosterCell(histSel, false)
+                histSel = view
+                highlightPosterCell(view, grid.hasFocus())
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {
+                highlightPosterCell(histSel, false)
+                histSel = null
+            }
+        })
+        grid.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus && grid.selectedItemPosition == android.widget.AdapterView.INVALID_POSITION &&
+                grid.count > 0
+            ) grid.setSelection(0)
+            highlightPosterCell(histSel, hasFocus)
         }
         grid.setOnItemLongClickListener { _, _, pos, _ ->
             prefs.removeHistory(items2[pos].playUrl)
@@ -3806,7 +4849,7 @@ class MainActivity : Activity() {
     /** 退出确认：多一层确认，避免遥控器误触直接结束应用 */
     private fun confirmExit() {
         val dialog = AlertDialog.Builder(this)
-            .setTitle("退出 DpadTV？")
+            .setTitle("退出加一？")
             .setMessage("播放进度已经保存，下次打开可以接着看。")
             .setPositiveButton("退出") { _, _ -> finish() }
             .setNegativeButton("取消", null)
@@ -3819,7 +4862,1181 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    /* ------------------------------------------------------ 加一专享 · 儿童电视首页 */
+
+    /** 上次没看完的记录：进度 >5s 且离结尾还有 1 分钟以上，按最近观看排序 */
+    private fun jiaResumeEntry(): HistoryEntry? {
+        return prefs.history().sortedByDescending { it.updatedAt }.firstOrNull { h ->
+            h.positionMs > 5_000 && !isHistoryFinished(h)
+        }
+    }
+
+    /** 只剩不到 1 分钟就算看完，不再占「继续观看」的坑位 */
+    private fun isHistoryFinished(h: HistoryEntry): Boolean =
+        h.durationMs > 0 && h.positionMs >= h.durationMs - 60_000
+
+    /** 海报选中态：放大 1.06、天蓝描边、阴影，动画过渡 */
+    private fun highlightPosterCell(cell: View?, active: Boolean) {
+        if (cell == null) return
+        val pl = cell.paddingLeft; val pt = cell.paddingTop
+        val pr = cell.paddingRight; val pb = cell.paddingBottom
+        cell.background = if (active) {
+            Ui.bg(this, Color.TRANSPARENT, Ui.R_POSTER, 0, 2, Ui.ACCENT)
+        } else {
+            Ui.bg(this, Color.TRANSPARENT, Ui.R_POSTER)
+        }
+        cell.setPadding(pl, pt, pr, pb)
+        val s = if (active) 1.05f else 1f
+        val z = if (active) dp(10).toFloat() else 0f
+        if (cell.isAttachedToWindow) {
+            cell.animate().scaleX(s).scaleY(s).translationZ(z).setDuration(140).start()
+        } else {
+            cell.scaleX = s; cell.scaleY = s; cell.translationZ = z
+        }
+    }
+
+    /**
+     * 首页大图：参考图的 hero —— 右边剧照铺满，左边压一层暗渐变放片名和播放入口。
+     * 有「继续看」优先续播，没有就用海报墙第一部的封面当门面。
+     *
+     * 注意：豆瓣推荐条目只有片名/封面/评分，没有简介和画质标签，
+     * 所以这里不编「4K HDR / 更新至第 36 集」这类假信息，只写能确定的状态。
+     */
+    private fun buildHero(entry: HistoryEntry?, item: DoubanItem?): View {
+        val title = entry?.title ?: item?.title.orEmpty()
+        // 历史里可能没存封面：按片名去海报墙找同一部，找不到就留空走占位图。
+        // 绝不能直接拿「第一部」的封面顶上，否则大图是熊出没、画面却是别的动画。
+        val cover = if (entry != null) {
+            entry.cover.ifBlank {
+                recommendItems.firstOrNull {
+                    it.title.contains(entry.title) || entry.title.contains(it.title)
+                }?.cover.orEmpty()
+            }
+        } else {
+            item?.cover.orEmpty()
+        }
+        val category = "动画片"
+        val outlineOff = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_CARD)
+        val outlineOn = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_CARD, 0, 2, ACCENT)
+        val outer = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(200),
+            )
+            isFocusable = true
+            isFocusableInTouchMode = true
+            clipChildren = false
+            foreground = outlineOff
+            setOnClickListener {
+                if (entry != null) play(entry.playUrl, entry.title)
+                else if (title.isNotEmpty()) quickPlay(title)
+            }
+            onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
+                v.foreground = if (hasFocus) outlineOn else outlineOff
+                val s = if (hasFocus) 1.012f else 1f
+                if (v.isAttachedToWindow) {
+                    v.animate().scaleX(s).scaleY(s).setDuration(if (hasFocus) 150 else 110).start()
+                } else {
+                    v.scaleX = s; v.scaleY = s
+                }
+            }
+        }
+        val card = FrameLayout(this).apply {
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(Ui.R_CARD).toFloat())
+                }
+            }
+        }
+        outer.addView(card, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+
+        val bg = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            // 没有封面时不要放「播放三角」占位图 —— 会被当成加载失败。
+            // 用一块深蓝渐变当底，再异步刮一张封面回来。
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFF4A2E9E.toInt(), 0xFF33207A.toInt(), 0xFF1B1250.toInt()),
+            )
+        }
+        card.addView(bg, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 没图时给一个很淡的播放符号，纯渐变也不至于像「坏了」
+        if (cover.isBlank()) {
+            card.addView(TextView(this).apply {
+                text = "▶"
+                setTextSize(96f)
+                setTextColor(0x1FFFFFFF)
+                gravity = Gravity.CENTER
+            }, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            ).apply { leftMargin = dp(300) })
+        }
+        if (cover.startsWith("pin:")) {
+            // 置顶条目的内置海报：首部用横版剧照，避免竖版海报铺满大图时过度裁切发糊
+            val res = if (cover == "pin:01") R.drawable.pin_hero_01 else pinnedCoverRes[cover] ?: 0
+            if (res != 0) bg.setImageResource(res)
+        } else if (cover.isNotBlank()) {
+            imageLoader.load(cover, dp(1200), dp(420)) { bmp ->
+                if (bmp != null) bg.setImageBitmap(bmp)
+            }
+        } else if (title.isNotBlank()) {
+            // 大图空着很难看：按片名走一次封面竞速，谁先给就用谁
+            Thread {
+                val url = api.raceCover(title)
+                if (url.isNullOrBlank() || isFinishing) return@Thread
+                val pic = url
+                runOnUiThread {
+                    imageLoader.load(pic, dp(1200), dp(420)) { bmp ->
+                        if (bmp != null) bg.setImageBitmap(bmp)
+                    }
+                }
+            }.start()
+        }
+        // 横向压暗：左半边够黑，字才压得住；右边留亮，剧照还看得见
+        card.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0xE61B1250.toInt(), 0xB81B1250.toInt(), 0x261B1250.toInt(), 0x001B1250),
+            )
+        }, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(44), dp(24), dp(24), dp(24))
+        }
+        info.addView(TextView(this).apply {
+            text = if (entry != null) "继续看" else "今日精选 · $category"
+            setTextSize(13f)
+            setTextColor(Ui.SUN)
+            paint.isFakeBoldText = true
+            letterSpacing = 0.08f
+        })
+        info.addView(TextView(this).apply {
+            text = title
+            setTextSize(34f)
+            setTextColor(TEXT_COLOR)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(6), 0, 0)
+            paint.isFakeBoldText = true
+        })
+        val pct = if (entry != null && entry.durationMs > 0) {
+            ((entry.positionMs * 100) / entry.durationMs).toInt().coerceIn(0, 100)
+        } else -1
+        info.addView(TextView(this).apply {
+            text = when {
+                entry != null && entry.positionMs > 0 ->
+                    "上次看到 " + clockText(entry.positionMs) + " · 点一下接着看"
+                entry != null -> "点一下接着看"
+                else -> "点一下，直接开始播放"
+            }
+            setTextSize(14f)
+            setTextColor(Ui.TEXT_DIM)
+            setPadding(0, dp(8), 0, 0)
+        })
+        info.addView(TextView(this).apply {
+            text = if (entry != null) "▶  继续播放" else "▶  开始播放"
+            setTextSize(15f)
+            setTextColor(INK)
+            gravity = Gravity.CENTER
+            setPadding(dp(24), 0, dp(24), 0)
+            background = Ui.bg(this@MainActivity, ACCENT, 22)
+            isFocusable = false
+            isClickable = false
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
+        ).apply { topMargin = dp(18) })
+
+        card.addView(info, FrameLayout.LayoutParams(
+            dp(600), ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.START or Gravity.CENTER_VERTICAL,
+        ))
+        // 看了一半的进度条贴着卡片底边，和流媒体首页一个习惯
+        if (pct >= 0) {
+            card.addView(android.widget.ProgressBar(
+                this, null, android.R.attr.progressBarStyleHorizontal,
+            ).apply {
+                max = 100
+                progress = pct
+                progressTintList = android.content.res.ColorStateList.valueOf(Ui.SUN)
+                progressBackgroundTintList =
+                    android.content.res.ColorStateList.valueOf(0x33FFFFFF)
+                minimumHeight = dp(4)
+            }, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.BOTTOM,
+            ).apply { leftMargin = dp(40); rightMargin = dp(40); bottomMargin = dp(12) })
+        }
+        return outer
+    }
+
+    private fun clockText(ms: Long): String {
+        val total = (ms / 1000).toInt()
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val s = total % 60
+        return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(java.util.Locale.US, "%d:%02d", m, s)
+    }
+
+    /* ------------------------------------------------ 继续观看 · 首页侧栏 */
+
+    /** 历史里缺封面的记录补一轮：刮削竞速拿到的封面写回 prefs，避免大图/侧栏是黑块 */
+    private var coverBackfillRunning = false
+
+    private fun backfillHistoryCovers() {
+        if (coverBackfillRunning) return
+        val missing = prefs.history().filter { it.cover.isBlank() }.take(6)
+        if (missing.isEmpty()) return
+        coverBackfillRunning = true
+        Thread {
+            var changed = false
+            for (h in missing) {
+                val url = runCatching { api.raceCover(h.title) }.getOrNull()
+                if (!url.isNullOrBlank()) {
+                    prefs.updateHistoryCover(h.playUrl, url)
+                    changed = true
+                }
+            }
+            coverBackfillRunning = false
+            // 补到图才重建首页，重建后这些记录已经有封面，不会反复刮
+            if (changed) runOnUiThread { if (currentScreen == "recommend") showRecommend() }
+        }.start()
+    }
+
+    /** 细进度条：珊瑚色已看部分 + 半透明白轨道 */
+    private fun progressBar(pct: Int): LinearLayout {
+        val p = pct.coerceIn(0, 100).toFloat()
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(View(this@MainActivity).apply { setBackgroundColor(Ui.CORAL) },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, p.coerceAtLeast(0.4f)))
+            addView(View(this@MainActivity).apply { setBackgroundColor(0x66FFFFFF) },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (100f - p).coerceAtLeast(0.01f)))
+        }
+    }
+
+    /** 「已看 42% · 还剩 29 分钟」；时长未知时退化成「看到 12:30」 */
+    private fun resumeMeta(h: HistoryEntry): String {
+        if (h.durationMs <= 0) return "看到 " + formatTime(h.positionMs)
+        val pct = ((h.positionMs * 100) / h.durationMs).toInt().coerceIn(0, 100)
+        val left = (h.durationMs - h.positionMs).coerceAtLeast(0)
+        return "已看 $pct% · 还剩 " + spanText(left)
+    }
+
+    private fun spanText(ms: Long): String {
+        val min = (ms / 60_000L).toInt()
+        // 历史卡只有 140dp 宽，「1 小时 13 分」会被裁成「1 小时 13」，
+        // 统一用分钟，短且不会缺字
+        return when {
+            min >= 1 -> "$min 分钟"
+            else -> "不到 1 分钟"
+        }
+    }
+
+    /** 侧栏里的一条：封面缩略图（底部带进度条）+ 片名 + 进度说明 */
+    private fun resumeRow(h: HistoryEntry): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+        applyFocusStyle(
+            row, Color.TRANSPARENT, null,
+            focusScale = 1.01f, inset = 0,
+            focusedOutline = ACCENT, radiusDp = 12,
+        )
+        val thumb = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(94), dp(56))
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(8).toFloat())
+                }
+            }
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, 8)
+        }
+        val img = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.poster_placeholder)
+        }
+        thumb.addView(img, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val pct = if (h.durationMs > 0) ((h.positionMs * 100) / h.durationMs).toInt() else 0
+        thumb.addView(progressBar(pct), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.BOTTOM))
+        row.addView(thumb)
+        if (h.cover.isNotBlank()) {
+            imageLoader.load(h.cover, dp(280), dp(170)) { bmp ->
+                if (bmp != null) img.setImageBitmap(bmp)
+            }
+        }
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        info.addView(TextView(this).apply {
+            text = h.title
+            setTextSize(14f)
+            setTextColor(TEXT_COLOR)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        info.addView(TextView(this).apply {
+            text = resumeMeta(h)
+            setTextSize(11f)
+            setTextColor(Ui.TEXT_FAINT)
+            maxLines = 1
+            setPadding(0, dp(3), 0, 0)
+        })
+        row.addView(info, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.setOnClickListener { play(h.playUrl, h.title) }
+        return row
+    }
+
+    /** 首页右侧「继续观看」面板：最近 3 条历史 + 全部入口 */
+    private fun buildResumePanel(entries: List<HistoryEntry>, rowOut: MutableList<View>): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.bg(this@MainActivity, Ui.SURFACE, Ui.R_CARD, 0, 1, Ui.STROKE)
+            clipToOutline = true
+            setPadding(dp(14), dp(12), dp(14), dp(8))
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(TextView(this).apply {
+            text = "继续观看"
+            setTextSize(15f)
+            setTextColor(TEXT_COLOR)
+            paint.isFakeBoldText = true
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(TextView(this).apply {
+            text = "全部 ›"
+            setTextSize(12f)
+            setTextColor(Ui.TEXT_DIM)
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnClickListener { showHistoryCards() }
+            applyFocusStyle(
+                this, Color.TRANSPARENT, this,
+                focusScale = 1.04f, inset = 0,
+                focusedOutline = ACCENT, radiusDp = 10,
+            )
+        })
+        card.addView(head)
+        card.addView(View(this).apply { setBackgroundColor(Ui.STROKE) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                topMargin = dp(8); bottomMargin = dp(6)
+            })
+        entries.take(2).forEach { h ->
+            val row = resumeRow(h)
+            rowOut.add(row)
+            card.addView(row, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(66),
+            ).apply { topMargin = dp(2) })
+        }
+        // 大图从 310dp 收到 210dp 后，右栏只放得下两条；不足两条时补一句说明
+        if (entries.size < 2) {
+            card.addView(TextView(this).apply {
+                text = "进度自动保存 · 下次开机接着看"
+                setTextSize(11f)
+                setTextColor(Ui.TEXT_FAINT)
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+        }
+        card.addView(View(this), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return card
+    }
+
+    private fun buildResumeCard(entry: HistoryEntry): View {
+        val outer = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(172),
+            ).apply { bottomMargin = dp(12) }
+            isFocusable = true
+            isFocusableInTouchMode = true
+            clipChildren = false
+            setOnClickListener { play(entry.playUrl, entry.title) }
+        }
+        applyFocusStyle(
+            outer, Color.TRANSPARENT,
+            focusScale = 1.02f, inset = 0,
+            focusedOutline = ACCENT, radiusDp = Ui.R_CARD,
+        )
+        val card = FrameLayout(this).apply {
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(Ui.R_CARD).toFloat())
+                }
+            }
+        }
+        outer.addView(card, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+        ).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+
+        val bg = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(R.drawable.poster_placeholder)
+        }
+        card.addView(bg, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 历史里没存封面时，用当前海报墙里同名条目的封面兜底，避免大卡是一块占位图
+        val heroCover = entry.cover.ifBlank {
+            recommendItems.firstOrNull {
+                it.title.contains(entry.title) || entry.title.contains(it.title)
+            }?.cover.orEmpty()
+        }
+        if (heroCover.startsWith("pin:")) {
+            val res = pinnedCoverRes[heroCover] ?: 0
+            if (res != 0) bg.setImageResource(res)
+        } else if (heroCover.isNotBlank()) {
+            imageLoader.load(heroCover, dp(900), dp(340)) { bmp ->
+                if (bmp != null) bg.setImageBitmap(bmp)
+            }
+        }
+        val shade = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0xF21B1250.toInt(), 0xB31B1250.toInt(), 0x801B1250.toInt()),
+            )
+        }
+        card.addView(shade, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val info = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(36), dp(18), dp(36), dp(18))
+        }
+        info.addView(TextView(this).apply {
+            text = "继续看"
+            setTextSize(14f)
+            setTextColor(ACCENT)
+            paint.isFakeBoldText = true
+        })
+        info.addView(TextView(this).apply {
+            text = entry.title
+            setTextSize(22f)
+            setTextColor(TEXT_COLOR)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(6), 0, 0)
+            paint.isFakeBoldText = true
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(TextView(this).apply {
+            text = "▶"
+            setTextSize(17f)
+            setTextColor(INK)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            background = Ui.bg(this@MainActivity, ACCENT, 22)
+        })
+        val pct = if (entry.durationMs > 0) {
+            ((entry.positionMs * 100) / entry.durationMs).toInt().coerceIn(0, 100)
+        } else 0
+        val pb = android.widget.ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal,
+        ).apply {
+            max = 100
+            progress = pct
+            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+            minimumHeight = dp(8)
+            layoutParams = LinearLayout.LayoutParams(0, dp(8), 1f).apply { leftMargin = dp(14) }
+        }
+        row.addView(pb)
+        info.addView(row, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(16) })
+        card.addView(info, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        return outer
+    }
+
+    /**
+     * 点海报直接播：立刻进播放器页面，由播放器显示「正在加载片源… / 缓冲中…」并在后台
+     * 完成搜索、详情和播放地址解析。原来在首页先同步等搜索 + 解析整季地址（十几秒），
+     * 首页只挂一个「正在播放」小角标，看着像卡死。
+     */
+    private fun quickPlay(title: String) {
+        val sources = prefs.sources().filter { it.enabled }
+        if (sources.isEmpty()) {
+            toast("请让家长在设置里配置片源")
+            showSetup()
+            return
+        }
+        // 停掉首页还没跑完的推荐/加载任务，避免回到首页时还挂着旧的加载角标
+        job?.cancel()
+        dismissProgress()
+        startActivity(Intent(this, PlayerActivity::class.java).apply {
+            putExtra(PlayerActivity.EXTRA_TITLE, title)
+            putExtra(PlayerActivity.EXTRA_PENDING_TITLE, title)
+        })
+    }
+
+    /**
+     * 把一季的播放地址批量解析成可播直链。
+     * 直链（.m3u8/.mp4）不联网；只有采集站给的 HTML 分享页才需要抓一次真实地址。
+     * 6 个线程 + 整体 8 秒上限：电视盒子的 CPU 和采集站都扛不住几十个并发，
+     * 超过上限的集数原样交给播放器，切到那一集时再试一次。
+     */
+    private fun resolveEpisodeUrls(eps: List<String>): List<String> {
+        if (eps.size <= 1) return eps.map { api.resolvePlayUrl(it) }
+        val out = arrayOfNulls<String>(eps.size)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+        return try {
+            val deadline = System.currentTimeMillis() + 8_000
+            val futures = eps.map { u ->
+                pool.submit(java.util.concurrent.Callable { runCatching { api.resolvePlayUrl(u) }.getOrDefault(u) })
+            }
+            futures.forEachIndexed { i, f ->
+                val left = deadline - System.currentTimeMillis()
+                out[i] = if (left > 0) {
+                    runCatching { f.get(left, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        .getOrDefault(eps[i])
+                } else {
+                    eps[i]
+                }
+            }
+            out.map { it ?: "" }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /* --------------------------------------------------------- 观看时长（改造新增） */
+
+    /**
+     * 胶囊的文案、进度、配色都从这里算一次。
+     * 首页胶囊和设置页共用同一套口径，免得两处各算一遍、数字对不上。
+     */
+    private class WatchStat(
+        val minutes: Int,
+        val limit: Int,
+        val progress: Float,
+        val title: String,
+        val subtitle: String,
+        val tint: Int,
+    )
+
+    private fun watchStat(): WatchStat {
+        val ms = prefs.todayWatchMs()
+        val minutes = (ms / 60_000L).toInt()
+        val limit = prefs.dailyLimitMinutes
+        val progress = if (limit > 0) (ms.toFloat() / (limit * 60_000f)).coerceIn(0f, 1f) else 0f
+        val title = when {
+            ms <= 0L -> "今天还没看动画"
+            minutes == 0 -> "今天看动画不到 1 分钟"
+            else -> "今天看动画 $minutes 分钟"
+        }
+        val subtitle: String
+        val tint: Int
+        when {
+            limit <= 0 -> {
+                subtitle = "不限时长，慢慢看"
+                tint = ACCENT
+            }
+            ms >= limit * 60_000L -> {
+                subtitle = "看够啦，休息一下吧"
+                tint = Ui.DANGER
+            }
+            // 75% 就开始提醒，不等到「正好满」才变脸：孩子看到颜色变了还有缓冲
+            progress >= 0.75f -> {
+                subtitle = "快到休息时间啦"
+                tint = Ui.SUN
+            }
+            ms <= 0L -> {
+                subtitle = "想看就点下面的动画片"
+                tint = ACCENT
+            }
+            else -> {
+                subtitle = "离休息还有一会儿"
+                tint = ACCENT
+            }
+        }
+        return WatchStat(minutes, limit, progress, title, subtitle, tint)
+    }
+
+    /**
+     * 首页右上角的观看时长胶囊：小环 + 「今天看动画 18 分钟 / 离休息还有一会儿」。
+     *
+     * 放右上角而不是弹窗：看电视的是孩子，弹窗挡画面又要点一下才消失；
+     * 一枚常驻小胶囊既能随时看，也不抢动画片的位置。点进去是给家长的设置。
+     */
+    private fun watchCapsule(): LinearLayout {
+        val st = watchStat()
+        val pillColor = Ui.SURFACE_HI
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(7), dp(18), dp(7))
+            isFocusable = true
+            isFocusableInTouchMode = true
+            contentDescription = "${st.title}，${st.subtitle}"
+            setOnClickListener { showWatchTime() }
+        }
+
+        pill.addView(WatchRing(this).apply {
+            progress = st.progress
+            label = st.minutes.toString()
+            tint = st.tint
+        }, LinearLayout.LayoutParams(dp(46), dp(46)))
+
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(11), 0, 0, 0)
+        }
+        texts.addView(TextView(this).apply {
+            text = st.title
+            setTextSize(14f)
+            setTextColor(TEXT_COLOR)
+            isSingleLine = true
+        })
+        texts.addView(TextView(this).apply {
+            text = st.subtitle
+            setTextSize(11f)
+            setTextColor(if (st.limit > 0 && st.minutes >= st.limit) Ui.DANGER else Ui.TEXT_DIM)
+            isSingleLine = true
+            setPadding(0, dp(2), 0, 0)
+        })
+        pill.addView(texts)
+
+        // 底色常驻 1dp 描边（像截图里那种淡淡的框），焦点时换成 2dp 亮边
+        pill.foreground = Ui.bg(this, Color.TRANSPARENT, 30, 0, 1, Ui.STROKE)
+        applyFocusStyle(
+            pill, pillColor, null,
+            focusScale = 1.04f, inset = 0, focusedOutline = ACCENT, radiusDp = 30,
+        )
+        return pill
+    }
+
+    /** 「还差 N 分钟到上限」这类话只在这一页说清楚，首页胶囊用来提示 */
+    private fun showWatchTime() {
+        currentScreen = "watchtime"
+        val col = screen()
+        col.addView(topBar("观看时长", back = { showRecommend() }))
+
+        val st = watchStat()
+        val summary = card().apply { setPadding(dp(22), dp(18), dp(22), dp(18)) }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(WatchRing(this).apply {
+            progress = st.progress
+            label = st.minutes.toString()
+            tint = st.tint
+        }, LinearLayout.LayoutParams(dp(72), dp(72)))
+
+        val words = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), 0, 0, 0)
+        }
+        words.addView(TextView(this).apply {
+            text = st.title
+            setTextSize(20f)
+            setTextColor(TEXT_COLOR)
+            paint.isFakeBoldText = true
+        })
+        val (leftNote, leftColor) = when {
+            st.limit <= 0 -> "没有设上限" to Ui.TEXT_DIM
+            st.minutes >= st.limit -> "已经到今天的上限，休息一下再看" to Ui.DANGER
+            st.minutes == 0 -> "今天还没开始，上限 ${st.limit} 分钟" to Ui.TEXT_DIM
+            else -> "离上限还有 ${st.limit - st.minutes} 分钟" to Ui.TEXT_DIM
+        }
+        words.addView(TextView(this).apply {
+            text = leftNote
+            setTextSize(13f)
+            setTextColor(leftColor)
+            setPadding(0, dp(4), 0, 0)
+        })
+        val prev = prefs.yesterdayWatchMs()
+        if (prev > 0L) {
+            val prevMin = (prev / 60_000L).toInt()
+            val diff = prevMin - st.minutes
+            words.addView(TextView(this).apply {
+                text = when {
+                    diff > 0 -> "昨天看了 $prevMin 分钟，今天少看 $diff 分钟"
+                    diff < 0 -> "昨天看了 $prevMin 分钟，今天多了 ${-diff} 分钟"
+                    else -> "昨天也看了 $prevMin 分钟"
+                }
+                setTextSize(12f)
+                setTextColor(Ui.TEXT_FAINT)
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+        row.addView(words)
+        summary.addView(row)
+        col.addView(summary)
+
+        // 上限用一排小胶囊：家长点两下就改完，不用进二级菜单再选一次
+        col.addView(sectionLabel("每天最多看"))
+        val presets = listOf(30, 45, 60, 90)
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        presets.forEach { m ->
+            chipRow.addView(chip("$m 分钟", active = st.limit == m) {
+                prefs.dailyLimitMinutes = m
+                toast("每天最多看 $m 分钟")
+                showWatchTime()
+            })
+        }
+        chipRow.addView(chip("不限", active = st.limit <= 0) {
+            prefs.dailyLimitMinutes = 0
+            toast("已取消时长上限")
+            showWatchTime()
+        })
+        col.addView(hScroll(chipRow))
+
+        col.addView(sectionLabel("家长"))
+        val parentCard = card()
+        parentCard.addView(settingRow(
+            "首页显示今日时长",
+            if (prefs.watchCapsuleVisible) "显示" else "隐藏",
+        ) {
+            prefs.watchCapsuleVisible = !prefs.watchCapsuleVisible
+            toast(if (prefs.watchCapsuleVisible) "首页已显示今日时长" else "首页已隐藏今日时长，计时照常")
+            showWatchTime()
+        })
+        parentCard.addView(divider())
+        parentCard.addView(settingRow("清零今天的计时", "从 0 分钟重新开始") {
+            AlertDialog.Builder(this)
+                .setTitle("清零今天的计时？")
+                .setMessage("只清今天的分钟数，观看记录和播放进度不受影响。")
+                .setPositiveButton("清零") { _, _ ->
+                    prefs.resetTodayWatch()
+                    toast("今天的计时已清零")
+                    showWatchTime()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        })
+        col.addView(parentCard)
+
+        col.addView(hintText("只统计真正在播的时间：暂停、缓冲、退出播放页都不算。每天零点自动重新计数。"))
+
+        col.addView(
+            button("返回首页", primary = true) { showRecommend() },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44),
+            ).apply { topMargin = dp(18) },
+        )
+        setScreen(ScrollView(this).apply { addView(col) })
+    }
+
     private fun showRecommend() {
+        // 只有从别的页面「回首页」才重置成动画片。首页内切分类（switchCategory → showRecommend）
+        // 不能重置，否则点「电影」会立刻弹回动画片。
+        if (currentScreen != "recommend") {
+            mediaType = "anime"
+            recommendTag = "动漫"
+        }
+        currentScreen = "recommend"
+        if (!recommendLoaded) {
+            loadRecommend()
+            return
+        }
+        val col = screen(padH = Ui.PAD_H, padV = 18)
+
+        /* ---------------- 顶栏：头像 + 加一 + 儿童电视 + 更新/观看时长胶囊 ---------------- */
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(14) }
+        }
+        val brand = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val avatarBox = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(18).toFloat())
+                }
+            }
+            background = Ui.bg(this@MainActivity, Ui.SURFACE_HI, 18)
+        }
+        avatarBox.addView(ImageView(this).apply {
+            setImageResource(R.drawable.jia_avatar)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        avatarBox.addView(TextView(this).apply {
+            text = "▶"
+            setTextSize(9f)
+            setTextColor(INK)
+            gravity = Gravity.CENTER
+            background = Ui.bg(this@MainActivity, ACCENT, 11)
+        }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.BOTTOM or Gravity.END).apply {
+            rightMargin = dp(2); bottomMargin = dp(2)
+        })
+        brand.addView(avatarBox)
+
+        val wordCol = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+        }
+        wordCol.addView(TextView(this).apply {
+            val s = SpannableString("加一")
+            s.setSpan(ForegroundColorSpan(TEXT_COLOR), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            s.setSpan(StyleSpan(Typeface.BOLD), 0, 2, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            text = s
+            setTextSize(26f)
+        })
+        wordCol.addView(TextView(this).apply {
+            text = "儿童电视"
+            setTextSize(12f)
+            setTextColor(INK)
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = Ui.bg(this@MainActivity, ACCENT, 8)
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = dp(10) })
+        brand.addView(wordCol)
+        header.addView(brand, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        // 更新胶囊放在观看时长左侧，观看时长永远贴齐内容右边缘（与继续观看卡片右缘对齐）
+        updateCapsule()?.let {
+            header.addView(it, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(12) })
+        }
+        val watchView: View? = if (prefs.watchCapsuleVisible) {
+            watchCapsule().also {
+                header.addView(it, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ))
+            }
+        } else null
+        col.addView(header)
+
+        /* ---------------- 顶部大图（参考流媒体首页：整块 hero） ---------------- */
+        // 历史里没封面的记录先补一轮，否则大图和「继续观看」都会是黑块
+        backfillHistoryCovers()
+        val resume = jiaResumeEntry()
+        val heroView: View = buildHero(resume, recommendItems.getOrNull(0))
+        // hero 右侧挂「继续观看」：电视上没有片库入口，想接着看只能记住片名去搜，
+        // 把最近 3 条摆在首屏，封面 + 进度条 + 还剩多久，一眼就知道看到哪了。
+        val histAll = prefs.history()
+            .filter { !isHistoryFinished(it) }
+            .sortedByDescending { it.updatedAt }
+            // 同一部动画看了两集会在历史里留两条，首页「继续观看」只保留最近看的那一集
+            .distinctBy { it.title.substringBefore(" · 第") }
+        val resumeRows = ArrayList<View>()
+        val heroRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(200),
+            )
+        }
+        heroRow.addView(heroView, LinearLayout.LayoutParams(0, dp(200), 1f))
+        if (histAll.isNotEmpty()) {
+            heroRow.addView(
+                buildResumePanel(histAll, resumeRows),
+                LinearLayout.LayoutParams(dp(300), dp(200)).apply { leftMargin = dp(14) },
+            )
+        }
+        col.addView(heroRow)
+
+        // 胶囊的「下」要落到海报墙，但 GridView 还没创建，先用引用占位
+        var gridRef: android.widget.GridView? = null
+
+        /* ---------------- 分类行：只保留「动画片」，右侧放设置 / 搜索（贴齐海报墙右缘） ---------------- */
+        fun homeActionButton(
+            label: String,
+            primary: Boolean,
+            onClick: () -> Unit,
+        ): TextView = TextView(this).apply {
+            text = label
+            setTextSize(14f)
+            setTypeface(typeface, if (primary) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(if (primary) Ui.ON_ACCENT else Ui.TEXT)
+            gravity = Gravity.CENTER
+            setPadding(dp(20), 0, dp(20), 0)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnClickListener { onClick() }
+            applyFocusStyle(
+                this,
+                if (primary) ACCENT else Ui.SURFACE,
+                this,
+                normalText = if (primary) Ui.ON_ACCENT else Ui.TEXT,
+                focusedBg = if (primary) Ui.BRIGHT else Ui.SURFACE_HI,
+                focusScale = 1.05f, inset = 0,
+                focusedOutline = if (primary) Color.WHITE else ACCENT,
+                radiusDp = 21,
+            )
+        }
+
+        val settingsBtn = homeActionButton("设置", false) { showSetup() }
+        val searchBtn = homeActionButton("搜索", true) { showHome() }
+
+        val tabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        val tabPill = TextView(this).apply {
+            text = "动画片"
+            setTextSize(15f)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Ui.ON_ACCENT)
+            setPadding(dp(22), 0, dp(22), 0)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnClickListener { switchCategory("anime", "动漫") }
+            applyFocusStyle(
+                this, Ui.CORAL, this,
+                normalText = Ui.ON_ACCENT,
+                focusedBg = Ui.CORAL,
+                focusScale = 1.04f, inset = 0,
+                focusedOutline = Ui.BRIGHT, radiusDp = 21,
+            )
+            setOnKeyListener { _, code, ev ->
+                if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_UP -> { heroView.requestFocus(); true }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> { settingsBtn.requestFocus(); true }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        val g = gridRef
+                        if (g != null) {
+                            if (g.selectedItemPosition == android.widget.AdapterView.INVALID_POSITION &&
+                                g.count > 0
+                            ) g.setSelection(0)
+                            g.requestFocus()
+                            true
+                        } else false
+                    }
+                    else -> false
+                }
+            }
+        }
+        tabs.addView(tabPill, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
+        ))
+        tabs.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        tabs.addView(settingsBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
+        ).apply { rightMargin = dp(10) })
+        tabs.addView(searchBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
+        ))
+
+        // 「继续观看」面板的焦点：左回大图，上回观看时长胶囊，最后一条往下落到搜索按钮
+        resumeRows.forEachIndexed { idx, row ->
+            row.setOnKeyListener { _, code, ev ->
+                if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> { heroView.requestFocus(); true }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (idx == 0) {
+                            (watchView ?: settingsBtn).requestFocus(); true
+                        } else false
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (idx == resumeRows.lastIndex) {
+                            searchBtn.requestFocus(); true
+                        } else false
+                    }
+                    else -> false
+                }
+            }
+        }
+        col.addView(tabs)
+
+        if (recommendItems.isEmpty()) {
+            val tip = card().apply {
+                setPadding(dp(24), dp(20), dp(24), dp(20))
+                addView(TextView(this@MainActivity).apply {
+                    text = if (prefs.serverUrl.isEmpty())
+                        "还没有内容\n请让家长点下方「设置」，配置服务器和片源"
+                    else "还没有内容\n请让家长检查设置里的服务器和片源"
+                    setTextColor(Ui.TEXT_DIM)
+                    setTextSize(16f)
+                    setLineSpacing(dp(6).toFloat(), 1f)
+                })
+            }
+            col.addView(tip)
+            setScreen(col, focusFirst = false)
+            root.post { settingsBtn.requestFocus() }
+            return
+        }
+
+        selectedPosterCell = null
+        var pageScrollRef: android.widget.ScrollView? = null
+        val grid = posterGrid(6).apply {
+            setSelector(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            adapter = recommendAdapter()
+            setOnItemClickListener { _, _, pos, _ ->
+                recommendItems.getOrNull(pos)?.let { quickPlay(it.title) }
+            }
+            setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long,
+                ) {
+                    val old = selectedPosterCell
+                    if (old != null && old !== view) highlightPosterCell(old, false)
+                    selectedPosterCell = view
+                    if (view != null) highlightPosterCell(view, hasFocus())
+                    val g = parent as? android.widget.GridView
+                    val sc = pageScrollRef
+                    if (g != null && sc != null && view != null && hasFocus()) {
+                        lastVisibleIndex = position
+                        // 第一排回到顶部（大图和顶栏重新出现）；其余行把选中卡片滚进可视区
+                        if (position < g.numColumns) {
+                            sc.smoothScrollTo(0, 0)
+                        } else {
+                            scrollHomeCellIntoView(sc, g, view)
+                        }
+                    }
+                    if (!isLoadingMore && !noMoreRecommend &&
+                        position >= recommendItems.size - 12
+                    ) {
+                        loadRecommend(true)
+                    }
+                }
+
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {
+                    highlightPosterCell(selectedPosterCell, false)
+                    selectedPosterCell = null
+                }
+            })
+            setOnFocusChangeListener { _, hasFocus ->
+                // 焦点从分类胶囊落到网格时，GridView 未必自动选中第一张；
+                // 没有 selectedItem 的话 OK 键不会触发 onItemClick（表现为按了没反应）。
+                if (hasFocus && selectedItemPosition == android.widget.AdapterView.INVALID_POSITION) {
+                    setSelection(0)
+                }
+                highlightPosterCell(selectedPosterCell, hasFocus)
+            }
+            setOnKeyListener { _, code, ev ->
+                if (code == KeyEvent.KEYCODE_DPAD_UP && ev.action == KeyEvent.ACTION_DOWN &&
+                    selectedItemPosition < numColumns
+                ) {
+                    // 第一排往上：按列位置回到分类行对应的按钮，焦点不会乱跳
+                    val col = selectedItemPosition.coerceAtLeast(0) % numColumns
+                    when {
+                        col >= numColumns - 1 -> searchBtn.requestFocus()
+                        col >= numColumns - 2 -> settingsBtn.requestFocus()
+                        else -> tabPill.requestFocus()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        gridRef = grid
+        recommendGrid = grid
+        col.addView(grid, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, homeGridHeight(grid, recommendItems.size)))
+        updateHomeGridHeight(grid, recommendItems.size)
+
+        heroView.setOnKeyListener { _, code, ev ->
+            if (code == KeyEvent.KEYCODE_DPAD_DOWN && ev.action == KeyEvent.ACTION_DOWN) {
+                tabPill.requestFocus()
+                true
+            } else if (code == KeyEvent.KEYCODE_DPAD_RIGHT && ev.action == KeyEvent.ACTION_DOWN) {
+                // 右边是「继续观看」面板，没有历史时回到默认的焦点搜索
+                if (resumeRows.isNotEmpty()) { resumeRows[0].requestFocus(); true } else false
+            } else {
+                false
+            }
+        }
+        watchView?.setOnKeyListener { _, code, ev ->
+            if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (resumeRows.isNotEmpty()) resumeRows[0].requestFocus()
+                    else searchBtn.requestFocus()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (resumeRows.isNotEmpty()) resumeRows[0].requestFocus() else false
+                }
+                else -> false
+            }
+        }
+        settingsBtn.setOnKeyListener { _, code, ev ->
+            if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> { tabPill.requestFocus(); true }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> { searchBtn.requestFocus(); true }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (resumeRows.isNotEmpty()) resumeRows.last().requestFocus()
+                    else heroView.requestFocus()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    pageScrollRef?.smoothScrollTo(0, 0)
+                    grid.setSelection(0); grid.requestFocus(); true
+                }
+                else -> false
+            }
+        }
+        searchBtn.setOnKeyListener { _, code, ev ->
+            if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> { settingsBtn.requestFocus(); true }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (resumeRows.isNotEmpty()) resumeRows.last().requestFocus()
+                    else heroView.requestFocus()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    pageScrollRef?.smoothScrollTo(0, 0)
+                    grid.setSelection(0); grid.requestFocus(); true
+                }
+                else -> false
+            }
+        }
+
+        val pageScroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(col, android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ))
+        }
+        pageScrollRef = pageScroll
+        setScreen(pageScroll, focusFirst = false)
+        // 初始焦点：大图（遥控器一按就是「播放」），比落在海报上更符合参考图的用法
+        root.postDelayed({
+            heroView.requestFocus()
+            highlightPosterCell(selectedPosterCell, true)
+        }, 120)
+    }
+
+    private fun showLegacyRecommend() {
         currentScreen = "recommend"
         if (recommendItems.isEmpty()) {
             loadRecommend()
@@ -3884,10 +6101,6 @@ class MainActivity : Activity() {
                     switchCategory("show", "综艺")
                 })
                 "search" -> bar.addView(button("搜索") { showHome() })
-                "live" -> bar.addView(button("直播") {
-                    liveChannels = emptyList()
-                    showLive()
-                })
                 "history" -> bar.addView(button("继续") { showHistoryCards() })
                 "sources" -> bar.addView(button("片源") { showSources() })
                 "setup" -> bar.addView(button("设置") { showSetup() })
@@ -3897,7 +6110,9 @@ class MainActivity : Activity() {
         homeBar = bar
 
         // 只保留「这一屏是什么」，去掉原来的「第 N 批 / 共 M 条」——那是调试信息
-        val sectionName = when {
+        val sectionName = if (prefs.serverUrl.isEmpty()) {
+            "本地片源 · 最新（配服务器可看豆瓣推荐）"
+        } else when {
             mediaType == "show" -> "豆瓣 · 综艺"
             mediaType == "anime" -> "豆瓣 · 动漫"
             mediaType == "tv" -> "豆瓣 · $recommendTag · 剧集"
@@ -3971,38 +6186,119 @@ class MainActivity : Activity() {
 
     /** 切换首页分类：抽出来是因为三个页签的点击逻辑原本各写了一遍 */
     private fun switchCategory(type: String, tag: String) {
+        if (mediaType == type && recommendTag == tag && recommendLoaded) return
+        val cached = applyPinnedAnime(type, categoryCache[type] ?: prefs.cachedRecommend(type))
+        if (cached.isNotEmpty()) {
+            // 这个分类本次已经拉到过：先秒切过去，再后台静默刷新，别让孩子对着加载提示等 6 秒
+            mediaType = type
+            recommendTag = tag
+            recommendItems = cached
+            recommendPage = 0
+            noMoreRecommend = false
+            isLoadingMore = false
+            recommendLoaded = true
+            showRecommend()
+            refreshRecommendSilently()
+            return
+        }
+        // 先留着旧海报：请求回来再整屏换掉，比清空后闪一下「暂无内容」体面
         mediaType = type
         recommendTag = tag
-        recommendItems = emptyList()
         recommendPage = 0
         noMoreRecommend = false
         isLoadingMore = false
-        showRecommend()
+        recommendLoaded = false
+        loadRecommend()
+    }
+
+    /**
+     * 后台静默刷新首页推荐：不弹进度、不重建整页。
+     * 拿到了就写缓存 + notifyDataSetChanged 就地换数据，焦点和滚动位置都不会丢。
+     */
+    private fun refreshRecommendSilently() {
+        val type = mediaType
+        val tag = recommendTag
+        scope.launch {
+            val fetched = withContext(Dispatchers.IO) {
+                runCatching { api.enrichDoubanCovers(api.douban(type, tag, 0, 48)) }.getOrNull()
+            } ?: return@launch
+            if (fetched.isEmpty()) return@launch
+            val items = applyPinnedAnime(type, fetched)
+            categoryCache[type] = items
+            prefs.saveRecommendCache(type, items)
+            // 用户已经切走（别的分类 / 别的页面）就不动当前界面，缓存留到下次
+            if (currentScreen != "recommend" || mediaType != type || recommendTag != tag) return@launch
+            if (isLoadingMore) return@launch
+            recommendItems = items
+            recommendPage = 0
+            noMoreRecommend = false
+            recommendLoaded = true
+            (recommendGrid?.adapter as? BaseAdapter)?.notifyDataSetChanged()
+        }
     }
 
     private fun loadRecommend(more: Boolean = false) {
+        // 无服务器 = 本地模式：豆瓣推荐接口走服务端，没有服务端就没有海报墙。
+        // 首页显示空状态引导（家长去设置配服务器），不跳搜索页、不弹框。
+        if (prefs.serverUrl.isEmpty()) {
+            recommendLoaded = true
+            recommendItems = emptyList()
+            showRecommend()
+            return
+        }
         if (more && (isLoadingMore || noMoreRecommend)) return
         isLoadingMore = true
         val page = if (more) recommendPage + 1 else 0
         runApi(if (more) "加载更多…" else "正在加载推荐…", {
-            api.douban(mediaType, recommendTag, page * 48, 48)
-        }, { items ->
+            // 服务端豆瓣接口只回了片名时（常见于豆瓣限流），用代理查豆瓣 suggest 补封面
+            api.enrichDoubanCovers(api.douban(mediaType, recommendTag, page * 48, 48))
+        }, { rawItems ->
             isLoadingMore = false
+            recommendLoaded = true
+            val items = if (more) rawItems else applyPinnedAnime(mediaType, rawItems)
             if (items.isEmpty()) {
                 if (more) {
                     noMoreRecommend = true
-                    toast("已经到底了")
                 } else {
-                    toast("没取到推荐，直接用搜索吧")
-                    showHome()
+                    recommendItems = emptyList()
+                    showRecommend()
                 }
             } else {
-                recommendItems = if (more) recommendItems + items else items
-                recommendPage = page
-                // 追加时记住当前滚动位置，重建网格后回到原处，避免"跳回顶部"又触发加载
-                if (more) pendingGridSelection = lastVisibleIndex
-                showRecommend()
+                if (more) {
+                    val g = recommendGrid
+                    recommendItems = recommendItems + items
+                    recommendPage = page
+                    if (currentScreen == "recommend" && g != null) {
+                        val sel = g.selectedItemPosition
+                        val hadFocus = g.hasFocus()
+                        (g.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                        updateHomeGridHeight(g, recommendItems.size)
+                        g.post {
+                            if (hadFocus) {
+                                g.setSelection(sel)
+                                g.requestFocus()
+                                val v = g.selectedView
+                                    ?: g.getChildAt(sel - g.firstVisiblePosition)
+                                if (v != null) {
+                                    selectedPosterCell = v
+                                    highlightPosterCell(v, true)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    recommendItems = items
+                    recommendPage = page
+                    categoryCache[mediaType] = items
+                    prefs.saveRecommendCache(mediaType, items)
+                    showRecommend()
+                }
             }
+        }, onError = {
+            isLoadingMore = false
+            recommendLoaded = true
+            noMoreRecommend = true
+            showRecommend()
         })
     }
 
@@ -4015,9 +6311,9 @@ class MainActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val holder = (convertView?.tag as? PosterHolder) ?: buildPoster()
             val item = recommendItems[position]
-            // 评分从标题里挪到封面角标：标题只放片名，扫读时不再被 ★8.7 打断
-            bindPoster(holder, item.cover, item.title, rating = item.rating)
-            holder.cell.setOnClickListener { doSearch(item.title) }
+            // 只显示海报 + 片名，不显示评分/年份/集数
+            bindPoster(holder, item.cover, item.title)
+            holder.cell.setOnClickListener { quickPlay(item.title) }
             return holder.cell
         }
     }

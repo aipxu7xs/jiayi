@@ -3,6 +3,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 应用内更新：下载完 APK 直接拉起系统安装器（电视上不用再插 U 盘） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 内置文件浏览器用：电视/投影仪常常没有 DocumentsUI，无法调系统文件选择器 -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -42,6 +44,17 @@
             android:exported="false"
             android:screenOrientation="landscape"
             android:theme="@style/AppTheme" />
+
+        <!-- 把下载到 cache 里的 APK 交给系统安装器：Android 7 起禁止 file:// 直传 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

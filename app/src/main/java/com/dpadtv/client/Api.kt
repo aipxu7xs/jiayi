@@ -98,7 +98,17 @@ class HttpError(val status: Int, val body: String) : Exception("HTTP $status")
 
 class Api(baseUrl: String) {
 
-    val baseUrl: String = baseUrl.trimEnd('/')
+    val baseUrl: String = normalizeBase(baseUrl)
+
+    companion object {
+        /** 用户常漏写协议（如填 xiaonian.xin），自动补 https://，避免 "no protocol" */
+        fun normalizeBase(raw: String): String {
+            var s = raw.trim().trimEnd('/')
+            if (s.isEmpty()) return ""
+            if (!s.contains("://")) s = "https://$s"
+            return s.trimEnd('/')
+        }
+    }
     private var cookie: String? = null
 
     fun restoreCookie(value: String?) {
@@ -241,6 +251,338 @@ class Api(baseUrl: String) {
         return Detail(urls, info)
     }
 
+    /* ------------------------------------------------------------ 封面刮削 */
+
+    /**
+     * 刮削源：用户给了 6 个采集站，这里只用「认片名参数」的那 4 个。
+     *
+     * api.wujinapi.com / api.zuidapi.com 实测忽略 wd 参数（传什么都回全库最新 20 条，
+     * total 十万+），塞进竞速只会白发请求、还可能贴错封面，所以不参与刮削，只当普通片源用。
+     */
+    private val coverSources = listOf(
+        "https://caiji.dyttzyapi.com",
+        "https://cj.rycjapi.com",
+        "https://api.ukuapi88.com",
+        "https://cj.lziapi.com",
+    )
+
+    /** 上次跑赢的源：下次先问它，命中率高的源往往也稳定地快 */
+    @Volatile
+    private var fastCoverHost: String = ""
+
+    /** 片名 → 封面，进程内缓存，翻页/重建首页不必再刮一遍 */
+    private val coverHits = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * 封面竞速：同时问豆瓣（走服务端代理）和几个采集站，**谁先给出对得上片名的封面就用谁**。
+     * 总预算 3.5 秒，全部失败返回 null（调用方渲染占位图），绝不串行等一圈。
+     */
+    fun raceCover(title: String, timeoutMs: Long = 3500): String? {
+        val wanted = title.trim()
+        if (wanted.isEmpty()) return null
+        val key = normTitle(wanted)
+        coverHits[key]?.let { return it }
+
+        val ordered = coverSources.sortedByDescending { it == fastCoverHost }
+        val viaServer = baseUrl.isNotEmpty()
+        val total = ordered.size + if (viaServer) 1 else 0
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(total)
+        val done = java.util.concurrent.ExecutorCompletionService<Pair<String, String>>(pool)
+        for (base in ordered) {
+            done.submit(java.util.concurrent.Callable {
+                base to cmsCover(base, wanted)
+            })
+        }
+        // 豆瓣直连在电视/盒子上常被墙，必须绕服务端代理；没配服务器就少一路
+        if (viaServer) {
+            done.submit(java.util.concurrent.Callable { "" to doubanCover(wanted) })
+        }
+        return try {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            repeat(total) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) return null
+                val f = done.poll(left, java.util.concurrent.TimeUnit.MILLISECONDS) ?: return null
+                val pair = runCatching { f.get() }.getOrNull() ?: return@repeat
+                val cover = pair.second
+                if (cover.isNotBlank()) {
+                    if (pair.first.isNotEmpty()) fastCoverHost = pair.first
+                    coverHits[key] = cover
+                    return cover
+                }
+            }
+            null
+        } catch (e: Exception) {
+            null
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** 单源刮削：Apple CMS 的按片名搜索，只认片名对得上的那条（防止贴到隔壁剧的封面） */
+    private fun cmsCover(base: String, title: String): String {
+        val text = fetchTextFast(
+            base.trimEnd('/') + "/api.php/provide/vod/?ac=detail&wd=" + enc(title),
+        )
+        val arr = JSONObject(text).optJSONArray("list") ?: return ""
+        for (i in 0 until minOf(arr.length(), 8)) {
+            val o = arr.optJSONObject(i) ?: continue
+            val pic = o.optString("vod_pic", "").ifEmpty { o.optString("pic", "") }
+            if (!pic.startsWith("http")) continue
+            if (titleMatch(o.optString("vod_name", ""), title)) return pic
+        }
+        return ""
+    }
+
+    /** 豆瓣 suggest（服务端代理代取），优先同名片名 */
+    private fun doubanCover(title: String): String {
+        if (baseUrl.isEmpty()) return ""
+        return runCatching {
+            val suggest = "https://movie.douban.com/j/subject_suggest?q=" + enc(title.trim())
+            val arr = JSONArray(fetchText(proxyUrl(suggest)))
+            var best = ""
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val img = o.optString("img", "")
+                if (img.isEmpty()) continue
+                if (titleMatch(o.optString("title", ""), title)) return@runCatching img
+                if (best.isEmpty()) best = img
+            }
+            best
+        }.getOrDefault("")
+    }
+
+    /** 片名比对：去空格标点后相同，或一方是另一方的前缀（「熊出没」↔「熊出没之神奇宝物2」） */
+    private fun titleMatch(a: String, b: String): Boolean {
+        val x = normTitle(a)
+        val y = normTitle(b)
+        if (x.isEmpty() || y.isEmpty()) return false
+        return x == y || x.startsWith(y) || y.startsWith(x)
+    }
+
+    private fun normTitle(s: String): String =
+        s.lowercase().replace(Regex("""[\s:：·・,，.。!！?？\-—_()（）\[\]【】]"""), "")
+
+    /**
+     * 批量补封面：只补空封面的条目，6 路并行、每条自己再并发竞速。
+     * 原来是一路串行查豆瓣 suggest，48 条海报要等十几秒，这就是「刮削慢」的根。
+     */
+    fun enrichDoubanCovers(items: List<DoubanItem>): List<DoubanItem> {
+        if (items.isEmpty() || items.none { it.cover.isBlank() }) return items
+        // 缺封面的多（服务器整体没图）时把单条预算压到 1.5 秒：
+        // 48 条 × 6 路并行，3.5 秒会拖成半分钟，首屏等不起。
+        val blanks = items.count { it.cover.isBlank() }
+        val budget = if (blanks > 12) 1500L else 3500L
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+        return try {
+            val tasks = items.map { item ->
+                java.util.concurrent.Callable {
+                    if (item.cover.isNotBlank()) item
+                    else item.copy(cover = raceCover(item.title, budget).orEmpty())
+                }
+            }
+            pool.invokeAll(tasks).map { it.get() }
+        } catch (e: Exception) {
+            items
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** 兼容旧调用点：单条封面也走竞速 */
+    fun suggestCover(title: String): String? = raceCover(title)
+
+    /**
+     * 把采集站给的「播放页地址」还原成真正的 m3u8。
+     * 很多源（如 ffzy）的 episodes 是 HTML 分享页，页内才有真实流地址：
+     *   <script> const url = "/20250420/49523_xxx/index.m3u8?sign=..."; </script>
+     * 已经是 m3u8 的直接返回。
+     */
+    fun resolvePlayUrl(url: String): String {
+        if (url.isEmpty()) return url
+        val lower = url.lowercase()
+        if (lower.contains(".m3u8") || lower.contains(".mp4")) return url
+        return runCatching {
+            val html = fetchTextShort(url)
+            // 优先取页面脚本里声明的 url，其次任意 m3u8 链接
+            val m = Regex("""const\s+url\s*=\s*["']([^"']+)["']""").find(html)
+                ?: Regex("""["']([^"']*\.m3u8[^"']*)["']""").find(html)
+            val raw = m?.groupValues?.get(1)?.trim().orEmpty()
+            if (raw.isEmpty()) return url
+            if (raw.startsWith("http")) raw else {
+                // 相对路径 → 补上分享页的协议和域名
+                val base = java.net.URL(url)
+                val port = if (base.port > 0) ":${base.port}" else ""
+                "${base.protocol}://${base.host}$port" + if (raw.startsWith("/")) raw else "/$raw"
+            }
+        }.getOrDefault(url)
+    }
+
+    /**
+     * 无服务器时的本地详情：直连采集站 ac=detail，解析 vod_play_url。
+     * Apple CMS 的集地址形如「第1集$http://...m3u8#第2集$http://...m3u8」，
+     * 多播放源用 $$$ 分隔，这里取第一个源的集列表。
+     */
+    fun localDetail(vodId: String, source: SourceConfig): Detail {
+        val base = source.url.substringBefore('?')
+        val text = fetchText("$base?ac=detail&ids=" + java.net.URLEncoder.encode(vodId, "UTF-8"))
+        val root = JSONObject(text)
+        val arr = root.optJSONArray("list") ?: JSONArray()
+        val o = arr.optJSONObject(0) ?: JSONObject()
+        val playUrl = o.optString("vod_play_url", "")
+        val episodes = playUrl.split("\$\$\$").firstOrNull().orEmpty()
+            .split('#').map { it.substringAfterLast('$') }.filter { it.startsWith("http") }
+        val vi = VideoInfo(
+            title = o.optString("vod_name", ""),
+            cover = o.optString("vod_pic", ""),
+            desc = o.optString("vod_content", ""),
+            remarks = o.optString("vod_remarks", ""),
+            year = o.optString("vod_year", ""),
+            area = o.optString("vod_area", ""),
+            actor = o.optString("vod_actor", ""),
+        )
+        return Detail(episodes, vi)
+    }
+
+    /**
+     * 无服务器时的本地搜索：逐片源直连 Apple CMS 的 search 接口。
+     * 返回 SearchItem 列表，供结果页复用。sourceUrl 记下片源 api 地址，供详情用。
+     */
+    fun localSearch(keyword: String, sources: List<SourceConfig>): SearchResult {
+        // 儿童电视要求「点一下马上播」：并发打前 4 个源、3 秒超时、谁先出结果用谁，
+        // 串行遍历 41 个源会让用户盯着转圈几分钟。
+        val candidates = sources.filter { it.enabled }.take(4)
+        if (candidates.isEmpty()) return SearchResult(emptyList(), 0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(candidates.size)
+        return try {
+            val futures = candidates.map { src ->
+                pool.submit(java.util.concurrent.Callable { searchOne(keyword, src) })
+            }
+            val deadline = System.currentTimeMillis() + 6_000
+            var failures = 0
+            val collected = ArrayList<SearchItem>()
+            while (System.currentTimeMillis() < deadline) {
+                var pending = 0
+                for (f in futures) {
+                    if (f.isDone && !f.isCancelled) {
+                        val r = runCatching { f.get() }.getOrNull()
+                        if (r == null) {
+                            failures++
+                        } else {
+                            r.filter { it.name.contains(keyword) || keyword.contains(it.name) }
+                                .forEach { if (collected.none { e -> e.vodId == it.vodId && e.sourceUrl == it.sourceUrl }) collected.add(it) }
+                        }
+                    } else {
+                        pending++
+                    }
+                }
+                // 已经拿到「剧集动画」或「完全同名」就不必再等剩下的源
+                if (collected.any { it.name.trim() == keyword.trim() } ||
+                    collected.any {
+                        Regex("集|完结|连载").containsMatchIn(it.remarks) ||
+                            Regex("第.{1,3}季|全\\d+集|TV版|动画").containsMatchIn(it.name)
+                    }
+                ) {
+                    return SearchResult(collected, failures)
+                }
+                if (pending == 0) break
+                Thread.sleep(60)
+            }
+            SearchResult(collected, failures)
+        } catch (e: Exception) {
+            SearchResult(emptyList(), candidates.size)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** 搜单个源，返回命中的条目（失败返回空表） */
+    private fun searchOne(keyword: String, src: SourceConfig): List<SearchItem> {
+        val base = src.url.substringBefore('?')
+        val text = fetchTextFast(
+            "$base?ac=vod-search&wd=" + java.net.URLEncoder.encode(keyword, "UTF-8"),
+        )
+        val root = JSONObject(text)
+        val arr = root.optJSONArray("list") ?: return emptyList()
+        val out = ArrayList<SearchItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("vod_name", "").ifEmpty { o.optString("name", "") }
+            if (name.isEmpty()) continue
+            out.add(SearchItem(
+                sourceName = src.name,
+                vodId = o.optString("vod_id", o.optString("id", "")),
+                name = name,
+                pic = o.optString("vod_pic", "").ifEmpty { o.optString("pic", "") },
+                typeName = o.optString("vod_class", o.optString("type_name", "")),
+                year = o.optString("vod_year", o.optString("year", "")),
+                remarks = o.optString("vod_remarks", o.optString("remarks", "")),
+                sourceUrl = src.url,
+            ))
+        }
+        return out
+    }
+
+    /** 极短超时（3s）：只用于「点了就要播」这条快路径 */
+    private fun fetchTextFast(url: String): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        return try {
+            conn.connectTimeout = 3000
+            conn.readTimeout = 3000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (conn.responseCode !in 200..299) throw HttpError(conn.responseCode, "")
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * 无服务器时的本地推荐：直接从采集站 API 拉最新影片当海报墙。
+     * Apple CMS 的 /api.php/provide/vod?ac=list 返回 {list:[{vod_name,vod_pic,...}]}。
+     * 逐个片源尝试，凑够一页就返回；封面缺失时用片名占位（海报渲染有兜底）。
+     */
+    fun localRecommend(sources: List<SourceConfig>, page: Int, pageSize: Int): List<DoubanItem> {
+        val out = LinkedHashMap<String, DoubanItem>()
+        // 只试前几个可用源：31 个源逐个请求（每个 8s 超时）会让首页转圈好几分钟。
+        // 这些采集站的 ac=list 大多返回同一批热门片，取前 4 个源足够凑满一屏。
+        val candidates = sources.filter { it.enabled }.take(4)
+        for (src in candidates) {
+            if (out.size >= pageSize) break
+            val base = src.url.substringBefore('?')
+            runCatching {
+                val text = fetchTextShort("$base?ac=list&pg=$page&limit=$pageSize")
+                val root = JSONObject(text)
+                val arr = root.optJSONArray("list") ?: return@runCatching
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("vod_name", "").ifEmpty { o.optString("name", "") }
+                    if (name.isEmpty() || name == "正在加载中...") continue
+                    val pic = o.optString("vod_pic", "").ifEmpty { o.optString("pic", "") }
+                    out.putIfAbsent(name, DoubanItem(name, pic, ""))
+                    if (out.size >= pageSize) break
+                }
+            }
+        }
+        return out.values.toList()
+    }
+
+    /** 本地推荐专用：更短的超时，避免首页久等 */
+    private fun fetchTextShort(url: String): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        return try {
+            conn.connectTimeout = 4000
+            conn.readTimeout = 6000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (conn.responseCode !in 200..299) throw HttpError(conn.responseCode, "")
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     /** 首页推荐。字段名在服务端可能是 list/subjects、cover/pic/img，这里做容错。 */
     fun douban(type: String, tag: String, pageStart: Int, pageSize: Int): List<DoubanItem> {
         val path = "/api/douban?type=" + enc(type) + "&tag=" + enc(tag) +
@@ -259,6 +601,17 @@ class Api(baseUrl: String) {
                 rating = o.optString("rating", o.optString("rate", "")),
             )
         }
+    }
+
+    /**
+     * 无服务器时直接用 App 自身解析订阅地址：拉原文 → 本地解析出片源 + 直播源。
+     * 这样「服务器可选」之后，添加订阅源仍然完全可用（不依赖 LibreTV 的 /api/source-list）。
+     * 解析失败会抛异常，交给调用方提示。
+     */
+    fun fetchSubscriptionDirect(url: String): Pair<List<SourceConfig>, List<LiveSource>> {
+        val text = fetchText(url)
+        if (text.isBlank()) throw IllegalStateException("订阅地址返回空内容")
+        return parseSourceList(text) to parseLiveSources(text)
     }
 
     /**
