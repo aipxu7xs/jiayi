@@ -262,7 +262,8 @@ object ManifestLoader {
 
     /** 失败返回 null，调用方保留 last-good 缓存。局域网地址用短超时，不在家时不用白等 */
     fun fetch(url: String, etag: String, connectTimeoutMs: Int = 8_000, readTimeoutMs: Int = 15_000): Result? {
-        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+        // 指向 NAS 端口的地址在隧道就绪时改走本地端口（ETag 缓存键仍按原始 url 记）
+        val conn = (java.net.URL(TunnelManager.rewriteViaTunnel(url)).openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             requestMethod = "GET"

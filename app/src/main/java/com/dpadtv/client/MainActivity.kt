@@ -365,13 +365,13 @@ class MainActivity : Activity() {
         api = Api(fallbackBaseUrl)
         api.restoreCookie(prefs.cookie)
         imageLoader = ImageLoader(api, coverDiskDir())
-        // 内置隧道：若配置了 auth key，后台自动连接；就绪后线路切到本地端口，掉线回退公网。
+        // 内置隧道：若配置了 auth key，后台自动连接。NAS 的地址不写死在调用处，
+        // 由 TunnelManager.rewriteViaTunnel 在底层按端口改写到本地端口（见 Api/Manifest）；
+        // 隧道就绪后再把启动时抢跑的清单/订阅补拉一次。api.baseUrl（豆瓣/状态等基座接口）不跟着切：
+        // NAS 上只有清单 + 爱奇艺采集源，没有 LibreTV 的 /api/douban、/api/status。
         if (BuildConfig.TS_AUTH_KEY.isNotBlank()) {
             tunnel = TunnelManager(this).apply {
-                onStateChanged = { ready, _ ->
-                    val target = if (ready) localBaseUrl().ifEmpty { fallbackBaseUrl } else fallbackBaseUrl
-                    api.updateBaseUrl(target)
-                }
+                onStateChanged = { ready, _ -> if (ready) onTunnelReady() }
                 start()
             }
         }
@@ -399,6 +399,48 @@ class MainActivity : Activity() {
             showRecommend()
         } else {
             showBoot()
+        }
+    }
+
+    private var tunnelReadyHandled = false
+
+    /**
+     * 隧道就绪：启动时抢跑的清单/订阅可能还在走局域网地址或公网兜底并已经超时，
+     * 这里立刻用隧道（rewriteViaTunnel 会把指向 NAS 端口的地址改到本地端口）补拉一次。
+     */
+    private fun onTunnelReady() {
+        if (tunnelReadyHandled) return
+        tunnelReadyHandled = true
+        refreshManifest()
+        autoRefreshSubscriptions()
+    }
+
+    private var homeRetryRunning = false
+
+    /**
+     * 首页推荐在启动图期间最多等 6.5 秒，网络稍慢就落到空态且不会自己恢复。
+     * 这里在后台补拉一次（只补空态，不打断已有内容），拿到就重画首页。
+     */
+    private fun retryEmptyHomeIfNeeded(delayMs: Long = 1500L) {
+        if (homeRetryRunning || recommendItems.isNotEmpty()) return
+        homeRetryRunning = true
+        scope.launch {
+            delay(delayMs)
+            val fresh = withContext(Dispatchers.IO) {
+                runCatching { api.enrichDoubanCovers(api.douban("anime", "动漫", 0, 48)) }.getOrNull()
+            }
+            homeRetryRunning = false
+            if (fresh.isNullOrEmpty() || isFinishing || isDestroyed) return@launch
+            if (recommendItems.isNotEmpty() || mediaType != "anime") return@launch
+            val items = applyPinnedAnime("anime", fresh)
+            recommendTag = "动漫"
+            recommendItems = items
+            recommendPage = 0
+            noMoreRecommend = false
+            recommendLoaded = true
+            categoryCache["anime"] = items
+            prefs.saveRecommendCache("anime", items)
+            if (currentScreen == "recommend") showRecommend()
         }
     }
 
@@ -1464,6 +1506,7 @@ class MainActivity : Activity() {
                 noMoreRecommend = true
             }
             showRecommend()
+            if (recommendItems.isEmpty()) retryEmptyHomeIfNeeded()
         }
     }
 
@@ -2973,45 +3016,64 @@ class MainActivity : Activity() {
      * 下次启动再试。本地一条订阅都没有时，用服务端预置的订阅链接兜底（顺带存成订阅，
      * 以后每次启动都能自动更新）。
      */
+    @Volatile private var subsRefreshRunning = false
+    @Volatile private var subsRefreshPending = false
+
     private fun autoRefreshSubscriptions() {
+        // 启动时（隧道还没就绪）那一轮与隧道就绪后的补拉不并发跑：并发会互相覆盖订阅状态
+        // （先失败的那轮把后成功的那轮写好的 lastError 又盖回失败）。正在跑就记一笔，跑完按新线路再来一轮。
+        if (subsRefreshRunning) {
+            subsRefreshPending = true
+            return
+        }
+        subsRefreshRunning = true
         scope.launch {
-            withContext(Dispatchers.IO) {
-                var subs = prefs.subscriptions().filter { it.enabled }
-                if (subs.isEmpty() && prefs.serverUrl.isNotEmpty()) {
-                    val urls = runCatching { api.status().defaultSubscriptions }.getOrDefault(emptyList())
-                    if (urls.isNotEmpty()) {
-                        prefs.addSubscriptions(urls.map { Subscription(url = it) })
-                        subs = prefs.subscriptions().filter { it.enabled }
-                    }
-                }
-                subs.forEach { sub ->
-                    val result = runCatching {
-                        // 内网地址（NAS）服务端代理拉不到，直接 App 直连；公网地址被拦成 HTML 时退回直连再试一次
-                        val pair = fetchSubscriptionPair(sub.url)
-                        // 一条都没解析出来不算成功：订阅状态要如实记成失败，下次启动还会再试
-                        if (pair.first.isEmpty()) {
-                            throw IllegalStateException("订阅地址没有解析出片源")
-                        }
-                        val count = mergeSubscriptionSources(pair.first)
-                        if (pair.first.isNotEmpty() && sub.url in prioritySubUrls()) {
-                            prefs.prioritySourceUrls = pair.first.joinToString(",") { it.url }
-                        }
-                        count
-                    }
-                    result.fold(
-                        onSuccess = { count ->
-                            prefs.updateSubscription(sub.url) {
-                                it.copy(lastSyncAt = System.currentTimeMillis(), lastCount = count, lastError = "")
-                            }
-                        },
-                        onFailure = { e ->
-                            prefs.updateSubscription(sub.url) {
-                                it.copy(lastError = e.message ?: e.javaClass.simpleName)
-                            }
-                        },
-                    )
-                }
+            try {
+                do {
+                    subsRefreshPending = false
+                    withContext(Dispatchers.IO) { refreshSubscriptionsOnce() }
+                } while (subsRefreshPending)
+            } finally {
+                subsRefreshRunning = false
             }
+        }
+    }
+
+    private fun refreshSubscriptionsOnce() {
+        var subs = prefs.subscriptions().filter { it.enabled }
+        if (subs.isEmpty() && prefs.serverUrl.isNotEmpty()) {
+            val urls = runCatching { api.status().defaultSubscriptions }.getOrDefault(emptyList())
+            if (urls.isNotEmpty()) {
+                prefs.addSubscriptions(urls.map { Subscription(url = it) })
+                subs = prefs.subscriptions().filter { it.enabled }
+            }
+        }
+        subs.forEach { sub ->
+            val result = runCatching {
+                // 内网地址（NAS）服务端代理拉不到，直接 App 直连；公网地址被拦成 HTML 时退回直连再试一次
+                val pair = fetchSubscriptionPair(sub.url)
+                // 一条都没解析出来不算成功：订阅状态要如实记成失败，下次启动还会再试
+                if (pair.first.isEmpty()) {
+                    throw IllegalStateException("订阅地址没有解析出片源")
+                }
+                val count = mergeSubscriptionSources(pair.first)
+                if (pair.first.isNotEmpty() && sub.url in prioritySubUrls()) {
+                    prefs.prioritySourceUrls = pair.first.joinToString(",") { it.url }
+                }
+                count
+            }
+            result.fold(
+                onSuccess = { count ->
+                    prefs.updateSubscription(sub.url) {
+                        it.copy(lastSyncAt = System.currentTimeMillis(), lastCount = count, lastError = "")
+                    }
+                },
+                onFailure = { e ->
+                    prefs.updateSubscription(sub.url) {
+                        it.copy(lastError = e.message ?: e.javaClass.simpleName)
+                    }
+                },
+            )
         }
     }
 
@@ -3021,8 +3083,10 @@ class MainActivity : Activity() {
      */
     private fun mergeSubscriptionSources(sources: List<SourceConfig>): Int {
         if (sources.isEmpty()) return 0
+        // NAS 经隧道下发的地址是本地端口，先统一换回 NAS 原始地址再合并，避免同一个源入库两条
+        val canonical = sources.map { it.copy(url = canonicalNasUrl(it.url)) }
         val current = prefs.sources()
-        val incoming = sources.associateBy { it.url }
+        val incoming = canonical.associateBy { it.url }
         val merged = current.map { old ->
             val fresh = incoming[old.url] ?: return@map old
             old.copy(
@@ -3032,7 +3096,7 @@ class MainActivity : Activity() {
             )
         }.toMutableList()
         val known = current.map { it.url }.toHashSet()
-        sources.forEach { s -> if (known.add(s.url)) merged.add(s) }
+        canonical.forEach { s -> if (known.add(s.url)) merged.add(s) }
         prefs.saveSources(merged)
         return sources.size
     }
@@ -3073,6 +3137,30 @@ class MainActivity : Activity() {
      * 拉一份订阅：内网地址直接 App 直连；公网地址先走服务端代理，被拦成 HTML / 403 时退回直连。
      */
     private fun fetchSubscriptionPair(url: String): Pair<List<SourceConfig>, List<LiveSource>> {
+        val pair = fetchSubscriptionPairRaw(url)
+        // NAS 经隧道返回的源地址是隧道本地端口（127.0.0.1:38999）；入库前换回 NAS 原始地址，
+        // 这样以后直连局域网 / 隧道未就绪时同一个源还能用（rewriteViaTunnel 会在需要时再改写），
+        // 也不会因为端口不同把同一个源入库两条。
+        return pair.first.map { it.copy(url = canonicalNasUrl(it.url)) } to pair.second
+    }
+
+    /**
+     * 隧道本地端口（http://127.0.0.1:<TS_LOCAL_PORT>）开头的地址映射回内置的 NAS 原始地址
+     * （PRIORITY_SUBS 的第一条订阅所在的 host:port）。不是 NAS 地址的原样返回。
+     */
+    private fun canonicalNasUrl(url: String): String {
+        if (BuildConfig.TS_LOCAL_PORT <= 0) return url
+        val tunnelOrigin = "http://127.0.0.1:${BuildConfig.TS_LOCAL_PORT}"
+        if (!url.startsWith(tunnelOrigin)) return url
+        val first = BuildConfig.PRIORITY_SUBS.split(',').map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return url
+        val u = runCatching { java.net.URI(first) }.getOrNull() ?: return url
+        val host = u.host
+        if (host.isNullOrEmpty()) return url
+        val origin = "${u.scheme}://$host" + if (u.port > 0) ":${u.port}" else ""
+        return origin + url.removePrefix(tunnelOrigin)
+    }
+
+    private fun fetchSubscriptionPairRaw(url: String): Pair<List<SourceConfig>, List<LiveSource>> {
         if (isLanUrl(url) || prefs.serverUrl.isEmpty()) {
             var pair = runCatching { api.fetchSubscriptionDirect(url, 2_500, 5_000) }
                 .getOrElse { emptyList<SourceConfig>() to emptyList<LiveSource>() }
@@ -3128,7 +3216,7 @@ class MainActivity : Activity() {
 
     /** 清单里要联网的部分：订阅片源、启动图 */
     private fun applyManifestRemote(m: Manifest) {
-        val subUrl = m.sourcesUrl
+        val subUrl = canonicalNasUrl(m.sourcesUrl)
         // 清单自己就是从 sourcesUrl 拉回来的（比如把清单放在了订阅地址上）：再当成订阅拉一次只会空转
         if (subUrl.isNotBlank() && subUrl !in manifestUrls()) {
             if (prefs.subscriptions().none { it.url == subUrl }) {
@@ -3189,7 +3277,8 @@ class MainActivity : Activity() {
                 val parsed = withContext(Dispatchers.IO) {
                     val list = ArrayList<Manifest>()
                     for (url in urls) {
-                        val lan = isLanUrl(url)
+                        // 隧道就绪时 NAS 地址会改走本地端口（走 DERP 首包可能要 1~2 秒），不再用局域网的短超时
+                        val lan = isLanUrl(url) && TunnelManager.activeLocalPort() <= 0
                         val result = ManifestLoader.fetch(
                             url,
                             prefs.manifestEtagOf(url),
@@ -7143,6 +7232,7 @@ class MainActivity : Activity() {
                 } else {
                     recommendItems = emptyList()
                     showRecommend()
+                    retryEmptyHomeIfNeeded()
                 }
             } else {
                 if (more) {
@@ -7180,6 +7270,7 @@ class MainActivity : Activity() {
             recommendLoaded = true
             noMoreRecommend = true
             showRecommend()
+            if (recommendItems.isEmpty()) retryEmptyHomeIfNeeded()
         })
     }
 

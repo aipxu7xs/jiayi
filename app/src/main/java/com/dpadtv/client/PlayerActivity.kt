@@ -979,10 +979,18 @@ class PlayerActivity : Activity() {
             .setCache(PlaybackCache.get(this))
             .setUpstreamDataSourceFactory(MeteredDataSource.Factory(httpFactory, netSpeedMeter))
             .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        // 播放列表可能被 M3u8Sanitizer 换成 file:// 的本地净化版（见 M3u8Sanitizer.kt）。
+        // 裸 DefaultHttpDataSource 见到 file:// 会把 FileURLConnection 强转 HttpURLConnection，
+        // 直接 ClassCastException → ERROR_CODE_IO_UNSPECIFIED，所以最外层按 scheme 分发：
+        // file:// 走 FileDataSource（不进缓存、不计网速），http(s) 仍走原来的缓存/计数/自定义 HTTP 链。
         // 直播不挂磁盘缓存：直播分片写进缓存既没用，分片被回收/304 时还会抛 IO 错，
         // 表现出来就是正在看的时候突然 ERROR_CODE_IO_UNSPECIFIED
-        val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+        val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(
+            this,
             if (isLive) MeteredDataSource.Factory(httpFactory, netSpeedMeter) else cacheFactory,
+        )
+        val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+            dataSourceFactory,
         ).apply {
             if (isLive) {
                 // HlsMediaSource 默认把播放起点放在「窗口最老端 + 3×分片时长」，

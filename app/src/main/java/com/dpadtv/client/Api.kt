@@ -106,15 +106,8 @@ class HttpError(val status: Int, val body: String) : Exception("HTTP $status")
 
 class Api(baseUrl: String) {
 
-    /** 服务器地址。运行时可切到内置隧道的本地端口（隧道掉线再切回公网）。 */
-    @Volatile
-    var baseUrl: String = normalizeBase(baseUrl)
-        private set
-
-    /** 隧道就绪/掉线时切换线路；置空表示无服务器（本地模式）。 */
-    fun updateBaseUrl(url: String) {
-        baseUrl = normalizeBase(url)
-    }
+    /** 服务器地址（公网/LibreTV 基座）。NAS 的地址由 TunnelManager.rewriteViaTunnel 在底层按需走隧道。 */
+    val baseUrl: String = normalizeBase(baseUrl)
 
     companion object {
         /** 用户常漏写协议（如填 xiaonian.xin），自动补 https://，避免 "no protocol" */
@@ -441,9 +434,17 @@ class Api(baseUrl: String) {
      */
     fun localDetail(vodId: String, source: SourceConfig): Detail {
         val base = source.url.substringBefore('?')
-        val text = fetchText("$base?ac=detail&ids=" + java.net.URLEncoder.encode(vodId, "UTF-8"))
-        val root = JSONObject(text)
-        val arr = root.optJSONArray("list") ?: JSONArray()
+        val idEnc = java.net.URLEncoder.encode(vodId, "UTF-8")
+        // 苹果CMS 系多数认 ids=，但 NAS 上的爱奇艺网关只认单数 id=，两种都试，取第一个有结果的
+        var arr = JSONArray()
+        for (key in listOf("ids", "id")) {
+            val root = runCatching { JSONObject(fetchText("$base?ac=detail&$key=$idEnc")) }.getOrNull() ?: continue
+            val list = root.optJSONArray("list")
+            if (list != null && list.length() > 0) {
+                arr = list
+                break
+            }
+        }
         val o = arr.optJSONObject(0) ?: JSONObject()
         val playUrl = o.optString("vod_play_url", "")
         val episodes = playUrl.split("\$\$\$").firstOrNull().orEmpty()
@@ -554,7 +555,7 @@ class Api(baseUrl: String) {
 
     /** 极短超时（3s）：只用于「点了就要播」这条快路径 */
     private fun fetchTextFast(url: String): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = URL(TunnelManager.rewriteViaTunnel(url)).openConnection() as HttpURLConnection
         return try {
             conn.connectTimeout = 3000
             conn.readTimeout = 3000
@@ -599,7 +600,7 @@ class Api(baseUrl: String) {
 
     /** 本地推荐专用：更短的超时，避免首页久等 */
     private fun fetchTextShort(url: String): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = URL(TunnelManager.rewriteViaTunnel(url)).openConnection() as HttpURLConnection
         return try {
             conn.connectTimeout = 4000
             conn.readTimeout = 6000
@@ -653,7 +654,7 @@ class Api(baseUrl: String) {
      * 用它来导入自己维护的源列表，就不必把源写死进 docker 环境变量。
      */
     fun fetchText(url: String, connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 15000): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = URL(TunnelManager.rewriteViaTunnel(url)).openConnection() as HttpURLConnection
         return try {
             conn.connectTimeout = connectTimeoutMs
             conn.readTimeout = readTimeoutMs

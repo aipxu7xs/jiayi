@@ -32,11 +32,40 @@ class TunnelManager(private val ctx: Context) {
         const val STATE_NEEDS_LOGIN = "needs_login"
         const val STATE_RUNNING = "running"
         const val STATE_ERROR = "error"
+
+        @Volatile private var current: TunnelManager? = null
+
+        /** 隧道就绪时的本地端口，未就绪返回 0 */
+        fun activeLocalPort(): Int = current?.let { if (it.isReady()) it.localPort else 0 } ?: 0
+
+        /**
+         * 把指向 NAS 的地址改写到隧道本地端口：只要端口等于 TS_REMOTE_PORT
+         * （例如局域网 http://192.168.1.36:18096/...），隧道就绪时改走 http://127.0.0.1:<localPort>。
+         * 这样局域网清单/订阅/采集源地址在异地也能原样使用，不用改库里的 URL。
+         * 隧道未就绪、非 NAS 地址、已经指向本机端口的地址原样返回。
+         */
+        fun rewriteViaTunnel(url: String): String {
+            val port = activeLocalPort()
+            if (port <= 0) return url
+            return runCatching {
+                val u = java.net.URI(url)
+                val host = u.host
+                if (host.isNullOrEmpty() || host == "127.0.0.1" || host == "localhost") return url
+                val p = if (u.port > 0) u.port else if (u.scheme == "https") 443 else 80
+                if (p.toLong() != BuildConfig.TS_REMOTE_PORT) return url
+                val tail = (u.rawPath ?: "").ifEmpty { "/" } + (u.rawQuery?.let { "?$it" } ?: "")
+                "http://127.0.0.1:$port$tail"
+            }.getOrDefault(url)
+        }
+    }
+
+    init {
+        current = this
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "tunnel-poll").apply { isDaemon = true } }
-    private var running = false
+    @Volatile private var running = false
     private var lastState = STATE_IDLE
     private var lastError = ""
     private var localPort = 0
@@ -204,5 +233,6 @@ class TunnelManager(private val ctx: Context) {
         }
         networkCallback = null
         executor.shutdownNow()
+        if (current === this) current = null
     }
 }
