@@ -903,25 +903,25 @@ class MainActivity : Activity() {
      * 封面刮削完成前只显示骨架色，不显示占位图；封面本身全程静态，焦点动画只动卡片外框。
      */
     /**
-     * 首页海报墙密度：卡片宽度固定在 82dp 左右，列数按屏宽算（1080p 上是 10 列）。
-     * 之前 4 列大卡一屏只能看一行不到，现在一屏能看 4 行左右。
+     * 首页海报墙密度：主流儿童电视首页（宝宝巴士 TV / VIDAA Kids）都是 16:9 横版大卡、每行 4~5 个。
+     * 卡片宽约 186dp，1080p 上 5 列；配合去掉顶部大图，一屏正好三行。
      */
-    private val posterTargetW = 82
-    private val posterGap = 14
-    /** 小卡片的圆角：沿用大卡片的 22dp 会把 82dp 宽的卡片削成胶囊 */
-    private val posterRadius = 10
+    private val posterTargetW = 186
+    private val posterGap = 16
+    /** 横版卡的圆角：沿用竖版大卡的 22dp 会把 100dp 高的卡片削成胶囊 */
+    private val posterRadius = 12
 
     private fun homePosterColumns(): Int {
         val wDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
         val avail = wDp - Ui.PAD_H * 2
         val cols = ((avail + posterGap) / (posterTargetW + posterGap)).toInt()
-        return cols.coerceIn(4, 12)
+        return cols.coerceIn(3, 6)
     }
 
     private fun buildKidsPoster(): PosterHolder {
         val cell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(6))
+            setPadding(dp(4), dp(2), dp(4), dp(6))
             setBackgroundColor(Color.TRANSPARENT)
             clipChildren = false
             clipToPadding = false
@@ -964,13 +964,16 @@ class MainActivity : Activity() {
         return holder
     }
 
-    /** 2:3 海报高度：列宽 = 屏宽 - 左右留白 - 列间距，再扣掉卡片内边距 */
-    private fun kidsPosterImageHeightPx(): Int {
+    /** 16:9 横版海报高度：列宽 = 屏宽 - 左右留白 - 列间距，再扣掉卡片内边距 */
+    private fun homePosterColWidthPx(): Int {
         val w = resources.displayMetrics.widthPixels
         val cols = homePosterColumns()
-        val colW = (w - dp(Ui.PAD_H) * 2 - dp(posterGap) * (cols - 1)) / cols
-        val imgW = (colW - dp(8)).coerceAtLeast(dp(48))
-        return (imgW * 1.5f).toInt()
+        return (w - dp(Ui.PAD_H) * 2 - dp(posterGap) * (cols - 1)) / cols
+    }
+
+    private fun kidsPosterImageHeightPx(): Int {
+        val imgW = (homePosterColWidthPx() - dp(8)).coerceAtLeast(dp(120))
+        return (imgW * 9f / 16f).toInt()
     }
 
     private fun bindKidsPoster(holder: PosterHolder, cover: String, title: String) {
@@ -985,7 +988,7 @@ class MainActivity : Activity() {
             pinnedCoverRes[cover]?.let { holder.img.setImageResource(it) }
             return
         }
-        imageLoader.load(cover, dp(220), dp(330)) { bmp ->
+        imageLoader.load(cover, dp(400), dp(225)) { bmp ->
             if (holder.img.tag == cover && bmp != null) holder.img.setImageBitmap(bmp)
         }
     }
@@ -5607,6 +5610,145 @@ class MainActivity : Activity() {
         return card
     }
 
+    /**
+     * 首页「继续观看」横版条：卡片几何与海报墙完全一致（同一列宽、16:9、同一圆角），
+     * 一屏里它就是海报墙上面的第一行，视觉上不分家。
+     * 卡片里叠一条底部进度条和「继续看」角标，进度一眼可见。
+     */
+    private fun buildResumeStrip(entries: List<HistoryEntry>, rowOut: MutableList<View>): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.TRANSPARENT)
+            clipChildren = false
+            clipToPadding = false
+            // 焦点放大后的选中框要盖在下面的海报墙上，否则底边会被后添加的 GridView 压住
+            elevation = dp(6).toFloat()
+        }
+        val colW = homePosterColWidthPx()
+        val imgH = kidsPosterImageHeightPx()
+        entries.take(homePosterColumns()).forEachIndexed { idx, h ->
+            // 外层只负责焦点框和放大，内容放在内层：描边单独叠一层 View，
+            // 画在内容之上，不会被图片和进度条盖掉（画在 cell 背景里实测会被盖住上下两条边）。
+            val outer = FrameLayout(this).apply {
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setBackgroundColor(Color.TRANSPARENT)
+                clipChildren = false
+                clipToPadding = false
+            }
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(4), dp(2), dp(4), dp(6))
+                setBackgroundColor(Color.TRANSPARENT)
+                clipChildren = false
+                clipToPadding = false
+            }
+            val frame = FrameLayout(this).apply {
+                background = Ui.skeletonBg(this@MainActivity, posterRadius)
+                clipToOutline = true
+                outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(
+                            0, 0, view.width, view.height, dp(posterRadius).toFloat(),
+                        )
+                    }
+                }
+            }
+            val img = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageResource(R.drawable.poster_placeholder)
+            }
+            frame.addView(img, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            // 历史里没存封面时，用海报墙里同名条目的封面兜底，避免整块占位图
+            val cover = h.cover.ifBlank {
+                recommendItems.firstOrNull {
+                    it.title.contains(h.title) || h.title.contains(it.title)
+                }?.cover.orEmpty()
+            }
+            if (cover.startsWith("pin:")) {
+                pinnedCoverRes[cover]?.let { img.setImageResource(it) }
+            } else if (cover.isNotBlank()) {
+                imageLoader.load(cover, dp(400), dp(225)) { bmp ->
+                    if (bmp != null) img.setImageBitmap(bmp)
+                }
+            }
+            // 底部压一层渐变，进度条压在渐变上，看得清
+            frame.addView(View(this).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.BOTTOM_TOP,
+                    intArrayOf(0xD90A0614.toInt(), 0x660A0614, 0x000A0614),
+                )
+            }, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40), Gravity.BOTTOM))
+            val pct = if (h.durationMs > 0) {
+                ((h.positionMs * 100) / h.durationMs).toInt().coerceIn(0, 100)
+            } else 0
+            frame.addView(android.widget.ProgressBar(
+                this, null, android.R.attr.progressBarStyleHorizontal,
+            ).apply {
+                max = 100
+                progress = pct
+                progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+                progressBackgroundTintList =
+                    android.content.res.ColorStateList.valueOf(0x55FFFFFF)
+            }, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(5), Gravity.BOTTOM))
+            frame.addView(TextView(this).apply {
+                text = if (pct > 0) "已看 $pct%" else "继续看"
+                setTextSize(11f)
+                setTextColor(0xFFFFFFFF.toInt())
+                paint.isFakeBoldText = true
+                setPadding(dp(10), dp(3), dp(10), dp(3))
+                background = Ui.bg(this@MainActivity, 0x990A0614.toInt(), 8)
+            }, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START).apply {
+                leftMargin = dp(8); topMargin = dp(8)
+            })
+            cell.addView(frame, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, imgH))
+            cell.addView(TextView(this).apply {
+                text = h.title
+                setTextSize(13f)
+                setTextColor(Ui.TEXT)
+                paint.isFakeBoldText = true
+                maxLines = 1
+                isSingleLine = true
+                gravity = Gravity.CENTER_HORIZONTAL
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(5), 0, 0)
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            outer.addView(cell, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            val ring = View(this).apply {
+                background = Ui.bg(this@MainActivity, Color.TRANSPARENT, posterRadius, 0, 3, Ui.ACCENT)
+                visibility = View.GONE
+            }
+            outer.addView(ring, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                setMargins(dp(2), dp(1), dp(2), dp(4))
+            })
+            outer.setOnFocusChangeListener { _, hasFocus ->
+                ring.visibility = if (hasFocus) View.VISIBLE else View.GONE
+                val s = if (hasFocus) 1.06f else 1f
+                val z = if (hasFocus) dp(12).toFloat() else 0f
+                if (outer.isAttachedToWindow) {
+                    outer.animate().scaleX(s).scaleY(s).translationZ(z)
+                        .setDuration(if (hasFocus) 180L else 120L).start()
+                } else {
+                    outer.scaleX = s; outer.scaleY = s; outer.translationZ = z
+                }
+            }
+            outer.setOnClickListener { play(h.playUrl, h.title) }
+            row.addView(outer, LinearLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { if (idx > 0) leftMargin = dp(posterGap) })
+            rowOut.add(outer)
+        }
+        return row
+    }
+
     private fun buildResumeCard(entry: HistoryEntry): View {
         val outer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -6001,7 +6143,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(14) }
+            ).apply { bottomMargin = dp(10) }
         }
         val brand = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -6077,33 +6219,18 @@ class MainActivity : Activity() {
             })
         }
 
-        /* ---------------- 顶部大图（参考流媒体首页：整块 hero） ---------------- */
-        // 历史里没封面的记录先补一轮，否则大图和「继续观看」都会是黑块
+        /* ---------------- 继续观看：横版卡条（去掉大图后作为第一行内容） ---------------- */
+        // 历史里没封面的记录先补一轮，否则「继续观看」会是黑块
         backfillHistoryCovers()
-        val resume = jiaResumeEntry()
-        val heroView: View = buildHero(resume, recommendItems.getOrNull(0))
-        // hero 右侧挂「继续观看」：电视上没有片库入口，想接着看只能记住片名去搜，
-        // 把最近 3 条摆在首屏，封面 + 进度条 + 还剩多久，一眼就知道看到哪了。
         val histAll = prefs.history()
             .filter { !isHistoryFinished(it) }
             .sortedByDescending { it.updatedAt }
             // 同一部动画看了两集会在历史里留两条，首页「继续观看」只保留最近看的那一集
             .distinctBy { it.title.substringBefore(" · 第") }
         val resumeRows = ArrayList<View>()
-        val heroRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(200),
-            )
-        }
-        heroRow.addView(heroView, LinearLayout.LayoutParams(0, dp(200), 1f))
-        if (histAll.isNotEmpty()) {
-            heroRow.addView(
-                buildResumePanel(histAll, resumeRows),
-                LinearLayout.LayoutParams(dp(300), dp(200)).apply { leftMargin = dp(14) },
-            )
-        }
-        col.addView(heroRow)
+        val resumeStrip: View? = if (histAll.isNotEmpty()) {
+            buildResumeStrip(histAll, resumeRows)
+        } else null
 
         // 胶囊的「下」要落到海报墙，但 GridView 还没创建，先用引用占位
         var gridRef: android.widget.GridView? = null
@@ -6141,7 +6268,7 @@ class MainActivity : Activity() {
         val tabs = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(14), 0, dp(6))
+            setPadding(0, dp(8), 0, dp(6))
         }
         // 分类胶囊整行去掉：首页只有「动画片」一类，再放一个页签没有任何信息量。
         // 这一行只留家长用的设置 / 搜索，右边缘贴齐海报墙。
@@ -6153,27 +6280,13 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
         ))
 
-        // 「继续观看」面板的焦点：左回大图，上回观看时长胶囊，最后一条往下落到搜索按钮
-        resumeRows.forEachIndexed { idx, row ->
-            row.setOnKeyListener { _, code, ev ->
-                if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-                when (code) {
-                    KeyEvent.KEYCODE_DPAD_LEFT -> { heroView.requestFocus(); true }
-                    KeyEvent.KEYCODE_DPAD_UP -> {
-                        if (idx == 0) {
-                            (watchView ?: settingsBtn).requestFocus(); true
-                        } else false
-                    }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> {
-                        if (idx == resumeRows.lastIndex) {
-                            searchBtn.requestFocus(); true
-                        } else false
-                    }
-                    else -> false
-                }
-            }
-        }
         col.addView(tabs)
+        // 「继续观看」卡条：紧贴操作行下面，作为海报墙上面的第一行内容
+        resumeStrip?.let {
+            col.addView(it, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(posterGap) })
+        }
 
         if (recommendItems.isEmpty()) {
             val tip = card().apply {
@@ -6195,7 +6308,7 @@ class MainActivity : Activity() {
 
         selectedPosterCell = null
         var pageScrollRef: android.widget.ScrollView? = null
-        // 首页海报墙：列数按屏宽算（1080p 上 10 列 2:3），一屏能看到 4 行左右
+        // 首页海报墙：5 列 16:9 横版卡，一屏铺满三行（第一行是「继续观看」时海报占两行）
         val grid = posterGrid(homePosterColumns()).apply {
             horizontalSpacing = dp(posterGap)
             verticalSpacing = dp(posterGap)
@@ -6247,12 +6360,14 @@ class MainActivity : Activity() {
                 if (code == KeyEvent.KEYCODE_DPAD_UP && ev.action == KeyEvent.ACTION_DOWN &&
                     selectedItemPosition < numColumns
                 ) {
-                    // 第一排往上：按列位置回到操作行对应的按钮，其余列回大图，焦点不会乱跳
+                    // 第一排往上：优先落到同一列的「继续观看」卡片；没有历史时回操作行按钮
                     val col = selectedItemPosition.coerceAtLeast(0) % numColumns
+                    val resumeCard = resumeRows.getOrNull(col)
                     when {
+                        resumeCard != null -> resumeCard.requestFocus()
                         col >= numColumns - 1 -> searchBtn.requestFocus()
                         col >= numColumns - 2 -> settingsBtn.requestFocus()
-                        else -> heroView.requestFocus()
+                        else -> (watchView ?: settingsBtn).requestFocus()
                     }
                     true
                 } else {
@@ -6266,28 +6381,30 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, homeGridHeight(grid, recommendItems.size)))
         updateHomeGridHeight(grid, recommendItems.size)
 
-        heroView.setOnKeyListener { _, code, ev ->
-            if (code == KeyEvent.KEYCODE_DPAD_DOWN && ev.action == KeyEvent.ACTION_DOWN) {
-                settingsBtn.requestFocus()
-                true
-            } else if (code == KeyEvent.KEYCODE_DPAD_RIGHT && ev.action == KeyEvent.ACTION_DOWN) {
-                // 右边是「继续观看」面板，没有历史时回到默认的焦点搜索
-                if (resumeRows.isNotEmpty()) { resumeRows[0].requestFocus(); true } else false
-            } else {
-                false
+        // 「继续观看」卡条：上回操作行按钮，下落回海报墙同一列
+        resumeRows.forEachIndexed { idx, card ->
+            card.setOnKeyListener { _, code, ev ->
+                if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (idx >= resumeRows.lastIndex - 1) searchBtn.requestFocus()
+                        else settingsBtn.requestFocus()
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        pageScrollRef?.smoothScrollTo(0, 0)
+                        grid.setSelection(idx.coerceAtMost(grid.count - 1))
+                        grid.requestFocus()
+                        true
+                    }
+                    else -> false
+                }
             }
         }
         watchView?.setOnKeyListener { _, code, ev ->
             if (ev.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
             when (code) {
-                KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (resumeRows.isNotEmpty()) resumeRows[0].requestFocus()
-                    else searchBtn.requestFocus()
-                    true
-                }
-                KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if (resumeRows.isNotEmpty()) resumeRows[0].requestFocus() else false
-                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> { settingsBtn.requestFocus(); true }
                 else -> false
             }
         }
@@ -6297,13 +6414,13 @@ class MainActivity : Activity() {
                 KeyEvent.KEYCODE_DPAD_LEFT -> false
                 KeyEvent.KEYCODE_DPAD_RIGHT -> { searchBtn.requestFocus(); true }
                 KeyEvent.KEYCODE_DPAD_UP -> {
-                    if (resumeRows.isNotEmpty()) resumeRows.last().requestFocus()
-                    else heroView.requestFocus()
-                    true
+                    (watchView ?: settingsBtn).requestFocus(); true
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
                     pageScrollRef?.smoothScrollTo(0, 0)
-                    grid.setSelection(0); grid.requestFocus(); true
+                    if (resumeRows.isNotEmpty()) resumeRows[0].requestFocus()
+                    else { grid.setSelection(0); grid.requestFocus() }
+                    true
                 }
                 else -> false
             }
@@ -6313,19 +6430,26 @@ class MainActivity : Activity() {
             when (code) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> { settingsBtn.requestFocus(); true }
                 KeyEvent.KEYCODE_DPAD_UP -> {
-                    if (resumeRows.isNotEmpty()) resumeRows.last().requestFocus()
-                    else heroView.requestFocus()
-                    true
+                    (watchView ?: searchBtn).requestFocus(); true
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
                     pageScrollRef?.smoothScrollTo(0, 0)
-                    grid.setSelection(0); grid.requestFocus(); true
+                    if (resumeRows.isNotEmpty()) resumeRows.last().requestFocus()
+                    else { grid.setSelection(0); grid.requestFocus() }; true
                 }
                 else -> false
             }
         }
 
-        val pageScroll = android.widget.ScrollView(this).apply {
+        val pageScroll = object : android.widget.ScrollView(this) {
+            override fun requestChildFocus(child: View?, focused: View?) {
+                val before = scrollY
+                super.requestChildFocus(child, focused)
+                // 焦点进海报墙时，ScrollView 默认会把网格顶到视口顶部，
+                // 顶栏和「继续观看」就被顶出屏幕了。滚动统一交给 onItemSelected 处理。
+                if (focused is android.widget.GridView && scrollY != before) scrollTo(0, before)
+            }
+        }.apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -6336,11 +6460,23 @@ class MainActivity : Activity() {
         }
         pageScrollRef = pageScroll
         setScreen(pageScroll, focusFirst = false)
-        // 初始焦点：大图（遥控器一按就是「播放」），比落在海报上更符合参考图的用法
+        // 初始焦点：海报墙第一张（置顶第一部），一按 OK 就是播放。
+        // GridView 刚创建时可能还没有选中项，这里手动把第一张的选中框画出来，
+        // 否则冷启动后遥控器按 OK 没反应、也看不出焦点在哪。
         root.postDelayed({
-            heroView.requestFocus()
-            highlightPosterCell(selectedPosterCell, true, Ui.R_CARD)
-        }, 120)
+            grid.setSelection(0)
+            grid.requestFocus()
+            val first = grid.getChildAt(0)
+            if (first != null) {
+                selectedPosterCell = first
+                highlightPosterCell(first, true, posterRadius)
+            }
+            // 焦点落到网格后 ScrollView 会自动把网格顶到视口顶部，把顶栏和「继续观看」顶出屏幕；
+            // 抢到焦点后立刻滚回页面顶部，首屏必须是完整三行。
+            pageScroll.scrollTo(0, 0)
+            pageScroll.post { pageScroll.scrollTo(0, 0) }
+            root.postDelayed({ pageScroll.scrollTo(0, 0) }, 200)
+        }, 260)
     }
 
     private fun showLegacyRecommend() {
