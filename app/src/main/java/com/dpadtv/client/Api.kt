@@ -88,7 +88,15 @@ data class VideoInfo(
 
 data class Detail(val episodes: List<String>, val info: VideoInfo)
 
-data class DoubanItem(val title: String, val cover: String, val rating: String)
+data class DoubanItem(
+    val title: String,
+    val cover: String,
+    val rating: String,
+    /** 清单置顶条目可指定搜索关键词，缺省用 title */
+    val keyword: String = "",
+    /** 清单置顶条目可指定 16:9 横版大图，缺省用 cover 裁切 */
+    val hero: String = "",
+)
 
 data class SearchResult(val items: List<SearchItem>, val failures: Int)
 

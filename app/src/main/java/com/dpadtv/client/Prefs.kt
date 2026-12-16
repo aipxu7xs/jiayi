@@ -323,6 +323,60 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("quiz_enabled", true)
         set(v) = sp.edit().putBoolean("quiz_enabled", v).apply()
 
+    /** 互动问答节奏：清单 parental.quiz 给默认值，用户在设置里改过就不再覆盖 */
+    var quizFirstMs: Int
+        get() = sp.getInt("quiz_first_ms", 120_000).coerceIn(30_000, 600_000)
+        set(v) = sp.edit().putInt("quiz_first_ms", v).apply()
+
+    var quizEveryMs: Int
+        get() = sp.getInt("quiz_every_ms", 600_000).coerceIn(120_000, 3_600_000)
+        set(v) = sp.edit().putInt("quiz_every_ms", v).apply()
+
+    /** 问答卡片出现后多久自动继续（毫秒） */
+    var quizAutoMs: Int
+        get() = sp.getInt("quiz_auto_ms", 7_000).coerceIn(3_000, 15_000)
+        set(v) = sp.edit().putInt("quiz_auto_ms", v).apply()
+
+    /** 某个键是否被用户写过：清单只给「没被用户改过」的项填默认值 */
+    fun hasKey(key: String): Boolean = sp.contains(key)
+
+    /* --------------------------------------------------------- 加一清单（jiayi.json） */
+
+    /** 清单地址；留空时用「服务器地址 + /jiayi.json」 */
+    var manifestUrl: String
+        get() = sp.getString("manifest_url", "") ?: ""
+        set(v) = sp.edit().putString("manifest_url", v.trim()).apply()
+
+    /** 上次成功拉到的清单原文（last-good），解析失败或断网时继续用它 */
+    var manifestJson: String
+        get() = sp.getString("manifest_json", "") ?: ""
+        set(v) = sp.edit().putString("manifest_json", v).apply()
+
+    /** 上次响应的 ETag，用于 If-None-Match */
+    var manifestEtag: String
+        get() = sp.getString("manifest_etag", "") ?: ""
+        set(v) = sp.edit().putString("manifest_etag", v).apply()
+
+    /** 已经下载到本地的启动图地址（换了地址才重新下） */
+    var manifestSplashUrl: String
+        get() = sp.getString("manifest_splash_url", "") ?: ""
+        set(v) = sp.edit().putString("manifest_splash_url", v).apply()
+
+    /** 首页公告；空串表示没有公告 */
+    var notice: String
+        get() = sp.getString("home_notice", "") ?: ""
+        set(v) = sp.edit().putString("home_notice", v).apply()
+
+    fun cachedManifest(): Manifest? {
+        val text = manifestJson
+        if (text.isBlank()) return null
+        return ManifestParser.parse(text)
+    }
+
+    fun saveManifest(text: String, etag: String) {
+        sp.edit().putString("manifest_json", text).putString("manifest_etag", etag).apply()
+    }
+
     /** 已经看过详情的版本 tag，用于把胶囊从"未读"变成普通状态 */
     var updateBannerSeen: String
         get() = sp.getString("update_banner_seen", "") ?: ""
@@ -700,7 +754,13 @@ class Prefs(ctx: Context) {
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val title = o.optString("title", "")
                 if (title.isEmpty()) null
-                else DoubanItem(title, o.optString("cover", ""), o.optString("rating", ""))
+                else DoubanItem(
+                    title,
+                    o.optString("cover", ""),
+                    o.optString("rating", ""),
+                    o.optString("keyword", ""),
+                    o.optString("hero", ""),
+                )
             }
         } catch (_: Exception) {
             emptyList()
@@ -710,7 +770,16 @@ class Prefs(ctx: Context) {
     fun saveRecommendCache(type: String, items: List<DoubanItem>) {
         if (items.isEmpty()) return
         val arr = JSONArray()
-        items.forEach { arr.put(JSONObject().put("title", it.title).put("cover", it.cover).put("rating", it.rating)) }
+        items.forEach {
+            arr.put(
+                JSONObject()
+                    .put("title", it.title)
+                    .put("cover", it.cover)
+                    .put("rating", it.rating)
+                    .put("keyword", it.keyword)
+                    .put("hero", it.hero),
+            )
+        }
         sp.edit().putString("recommend_cache_$type", arr.toString()).apply()
     }
 }

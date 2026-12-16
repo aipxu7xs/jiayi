@@ -96,12 +96,28 @@ class MainActivity : Activity() {
     private fun pinNormTitle(s: String): String =
         s.lowercase().replace(Regex("""[\s:：·・,，.。!！?？\-—_()（）\[\]【】]"""), "")
 
-    /** 首页动画推荐统一入口：12 部指定动画固定置顶，后面的服务端推荐照原顺序保留 */
+    /** 当前生效的清单（本地 last-good 缓存，启动时同步读一次） */
+    private var manifest: Manifest? = null
+
+    /** 首页动画推荐统一入口：指定动画固定置顶，后面的服务端推荐照原顺序保留。
+     *  清单 home.pinned 给了条目就用清单的（顺序即展示顺序），否则退回内置的 12 部。 */
     private fun applyPinnedAnime(type: String, items: List<DoubanItem>): List<DoubanItem> {
         if (type != "anime") return items
-        val pinnedNorms = pinnedAnimeSpecs.map { pinNormTitle(it.first) }.toSet()
+        val specs: List<Triple<String, String, ManifestPinned?>> = manifest?.home?.pinned
+            ?.take(12)
+            ?.map { Triple(it.title, it.cover, it) }
+            ?: pinnedAnimeSpecs.map { (title, cover) -> Triple(title, cover, null) }
+        val pinnedNorms = specs.map { pinNormTitle(it.first) }.toSet()
         val rest = items.filter { pinNormTitle(it.title) !in pinnedNorms }
-        val pinned = pinnedAnimeSpecs.map { (title, cover) -> DoubanItem(title, cover, "") }
+        val pinned = specs.map { (title, cover, spec) ->
+            DoubanItem(
+                title = title,
+                cover = cover,
+                rating = "",
+                keyword = spec?.keyword.orEmpty().ifBlank { title },
+                hero = spec?.hero.orEmpty(),
+            )
+        }
         return pinned + rest
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -151,6 +167,8 @@ class MainActivity : Activity() {
     private var busyView: TextView? = null
     /** 首页右上角更新胶囊的容器：检测是异步的，结果回来时要能就地把胶囊插进去 */
     private var capsuleHost: LinearLayout? = null
+    /** 首页顶栏这次画出来时有没有带更新胶囊（清单晚到时靠它决定要不要重画） */
+    private var homeCapsuleShown = false
     /** 设置页页脚（版本号 + 有没有新版本），检测结果回来时同样要就地刷新 */
     private var footerView: TextView? = null
 
@@ -299,8 +317,12 @@ class MainActivity : Activity() {
         imageLoader = ImageLoader(api, coverDiskDir())
         // 启动后台清理两天内没再看过的视频缓存（30 分钟内只扫一次）
         PlaybackCache.purgeExpiredAsync(this)
+        // 先用上次存下来的清单（last-good）把置顶/公告/家长默认值落地，保证首页第一眼就是对的
+        prefs.cachedManifest()?.let { applyManifestLocal(it) }
         // 每次启动都后台静默更新订阅源：片源换了地址不用手动点「刷新」
         autoRefreshSubscriptions()
+        // 再后台拉一次清单（带 ETag），有变化才重新落地
+        refreshManifest()
         maybeCheckUpdate()
 
         root = FrameLayout(this)
@@ -1293,12 +1315,16 @@ class MainActivity : Activity() {
 
     /* --------------------------------------------------------- 启动与服务器配置 */
 
-    /** 启动页：铺满整张高清小电视插画壁纸，不叠任何文字/按钮/转圈；后台趁机做海报刮削 */
+    /** 启动页：铺满整张高清小电视插画壁纸，不叠任何文字/按钮/转圈；后台趁机做海报刮削。
+     *  清单给了 branding.splash 就用下载到本地的那张，否则用内置插画。 */
     private fun showBoot() {
         currentScreen = "boot"
         val stage = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val remote = bootSplashFile()?.let {
+            runCatching { android.graphics.BitmapFactory.decodeFile(it.absolutePath) }.getOrNull()
+        }
         stage.addView(ImageView(this).apply {
-            setImageResource(R.drawable.boot_splash)
+            if (remote != null) setImageBitmap(remote) else setImageResource(R.drawable.boot_splash)
             scaleType = ImageView.ScaleType.CENTER_CROP
         }, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -1652,6 +1678,8 @@ class MainActivity : Activity() {
             .filter { it.startsWith("http") && !it.contains(".m3u", true) }
 
     private fun maybeCheckUpdate() {
+        // 清单里已经带了更新信息：清单就是唯一来源，不再去翻订阅源
+        if (manifest?.app != null) return
         val now = System.currentTimeMillis()
         // 拿到结果后 30 分钟内不再请求；请求失败（断网/被墙/限流）只等 10 分钟，
         // 免得一次网络抖动就把更新提示压掉半天。
@@ -1668,35 +1696,40 @@ class MainActivity : Activity() {
         ) { info ->
             prefs.lastUpdateCheck = now
             prefs.updateCheckFailed = info == null
-            if (info == null) return@check
-            if (!info.isNewerThan(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)) {
-                prefs.latestTag = ""
-                prefs.latestNotes = ""
-                prefs.latestUrl = ""
-                prefs.latestApk = ""
-                prefs.latestCode = 0
-                prefs.latestForce = false
-            } else {
-                val tag = info.versionName.ifBlank { "新版本" }
-                val firstSeen = prefs.latestTag != tag
-                prefs.latestTag = tag
-                prefs.latestNotes = info.notes
-                prefs.latestUrl = info.pageUrl
-                prefs.latestApk = info.apkUrl
-                prefs.latestCode = info.versionCode
-                prefs.latestForce = info.isForcedFor(BuildConfig.VERSION_CODE)
-                if (prefs.latestForce && info.apkUrl.isNotBlank()) {
-                    // 强制更新：不弹「稍后」，直接整页拦住
-                    showForceUpdateGate(tag, info.notes, info.apkUrl)
-                } else if (firstSeen) {
-                    toast("发现新版本 $tag，可在设置里一键更新")
-                }
-            }
-            // 检查是异步的：首页早就画好了，光把 latestTag 写进 prefs 不会自己长出胶囊。
-            // 以前只有进一次设置再回来（首页被重建）才看得到提示，现在就地补一次。
-            refreshUpdateHints()
-            syncUpdateRow()
+            applyUpdateInfo(info)
         }
+    }
+
+    /** 把查到的更新信息落到本地并刷新提示；清单 app 段和订阅源都走这里 */
+    private fun applyUpdateInfo(info: AppUpdater.Info?) {
+        if (info == null) return
+        if (!info.isNewerThan(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)) {
+            prefs.latestTag = ""
+            prefs.latestNotes = ""
+            prefs.latestUrl = ""
+            prefs.latestApk = ""
+            prefs.latestCode = 0
+            prefs.latestForce = false
+        } else {
+            val tag = info.versionName.ifBlank { "新版本" }
+            val firstSeen = prefs.latestTag != tag
+            prefs.latestTag = tag
+            prefs.latestNotes = info.notes
+            prefs.latestUrl = info.pageUrl
+            prefs.latestApk = info.apkUrl
+            prefs.latestCode = info.versionCode
+            prefs.latestForce = info.isForcedFor(BuildConfig.VERSION_CODE)
+            if (prefs.latestForce && info.apkUrl.isNotBlank()) {
+                // 强制更新：不弹「稍后」，直接整页拦住
+                showForceUpdateGate(tag, info.notes, info.apkUrl)
+            } else if (firstSeen) {
+                toast("发现新版本 $tag，可在设置里一键更新")
+            }
+        }
+        // 检查是异步的：首页早就画好了，光把 latestTag 写进 prefs 不会自己长出胶囊。
+        // 以前只有进一次设置再回来（首页被重建）才看得到提示，现在就地补一次。
+        refreshUpdateHints()
+        syncUpdateRow()
     }
 
     /* ------------------------------------------------------- 应用内更新 */
@@ -2885,6 +2918,126 @@ class MainActivity : Activity() {
         sources.forEach { s -> if (known.add(s.url)) merged.add(s) }
         prefs.saveSources(merged)
         return sources.size
+    }
+
+    /* --------------------------------------------------------- 加一清单（jiayi.json） */
+
+    /** 清单地址：设置里填过就用填的，否则「服务器地址 + /jiayi.json」 */
+    private fun manifestUrl(): String {
+        val custom = prefs.manifestUrl
+        if (custom.isNotBlank()) return custom
+        val server = prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL }
+        return if (server.isBlank()) "" else server.trimEnd('/') + "/jiayi.json"
+    }
+
+    /** 启动图：清单给了 branding.splash 且已下载成功就用它，否则用内置插画 */
+    private fun bootSplashFile(): java.io.File? {
+        if (prefs.manifestSplashUrl.isBlank()) return null
+        val f = java.io.File(cacheDir, "manifest_splash.jpg")
+        return if (f.exists() && f.length() > 1024) f else null
+    }
+
+    /** 清单里不依赖网络的部分：置顶、公告、家长默认值、片源合并。启动时同步跑一次 */
+    private fun applyManifestLocal(m: Manifest) {
+        manifest = m
+        prefs.notice = m.notice
+        if (m.sources.isNotEmpty()) {
+            mergeSubscriptionSources(
+                m.sources.map {
+                    SourceConfig(
+                        name = it.name,
+                        url = it.url,
+                        detail = it.detail,
+                        isAdult = it.isAdult,
+                        enabled = it.enabled,
+                    )
+                },
+            )
+        }
+        // 家长默认值只填「用户没动过」的项：改过一次就永远以用户为准
+        m.parental?.let { p ->
+            if (!prefs.hasKey("daily_limit_min")) p.dailyLimitMinutes?.let { prefs.dailyLimitMinutes = it }
+            if (!prefs.hasKey("cache_limit_mb")) p.cacheLimitMb?.let { prefs.cacheLimitMb = it }
+            p.quiz?.let { q ->
+                if (!prefs.hasKey("quiz_enabled")) q.enabled?.let { prefs.quizEnabled = it }
+                if (!prefs.hasKey("quiz_first_ms")) q.firstMs?.let { prefs.quizFirstMs = it }
+                if (!prefs.hasKey("quiz_every_ms")) q.everyMs?.let { prefs.quizEveryMs = it }
+                if (!prefs.hasKey("quiz_auto_ms")) q.autoMs?.let { prefs.quizAutoMs = it }
+            }
+        }
+    }
+
+    /** 清单里要联网的部分：订阅片源、启动图 */
+    private fun applyManifestRemote(m: Manifest) {
+        val subUrl = m.sourcesUrl
+        if (subUrl.isNotBlank()) {
+            if (prefs.subscriptions().none { it.url == subUrl }) {
+                prefs.addSubscriptions(listOf(Subscription(url = subUrl, name = "清单片源")))
+            }
+            runCatching {
+                var pair = if (prefs.serverUrl.isNotEmpty()) api.importSubscription(subUrl)
+                           else api.fetchSubscriptionDirect(subUrl)
+                if (pair.first.isEmpty()) pair = api.fetchSubscriptionDirect(subUrl)
+                mergeSubscriptionSources(pair.first)
+            }
+        }
+        val splash = m.branding?.splash.orEmpty()
+        val dest = java.io.File(cacheDir, "manifest_splash.jpg")
+        if (splash.isBlank()) {
+            if (prefs.manifestSplashUrl.isNotBlank()) {
+                prefs.manifestSplashUrl = ""
+                dest.delete()
+            }
+        } else if (splash != prefs.manifestSplashUrl) {
+            if (ManifestLoader.download(splash, dest)) prefs.manifestSplashUrl = splash
+        }
+    }
+
+    /** 清单里的更新信息：比当前版本新才落地，旧的清单不会把已经装好的新版本压回去 */
+    private fun applyManifestApp(a: ManifestApp) {
+        if (a.versionCode <= BuildConfig.VERSION_CODE) return
+        applyUpdateInfo(
+            AppUpdater.Info(
+                versionName = a.versionName,
+                versionCode = a.versionCode,
+                apkUrl = a.url,
+                notes = a.changelog,
+                pageUrl = "",
+                force = a.force,
+                minVersionCode = a.minVersionCode,
+            ),
+        )
+        // 清单是启动后才到的：首页已经画好且当时还没有胶囊，就地重画一次，新版本提示才长得出来
+        if (currentScreen == "recommend" && !homeCapsuleShown && updateCapsule() != null) {
+            showRecommend()
+        }
+    }
+
+    /**
+     * 启动时后台拉一次清单：304 直接收工；断网或解析失败保留 last-good，不动本地数据。
+     * 清单的 app 段是更新的唯一来源，所以哪怕 304 也要把缓存里的更新信息过一遍。
+     */
+    private fun refreshManifest() {
+        val url = manifestUrl()
+        scope.launch {
+            if (url.isNotBlank()) {
+                val result = withContext(Dispatchers.IO) { ManifestLoader.fetch(url, prefs.manifestEtag) }
+                if (result != null && !result.notModified) {
+                    val parsed = ManifestParser.parse(result.body)
+                    if (parsed != null) {
+                        val pinnedBefore = manifest?.home?.pinned
+                        prefs.saveManifest(result.body, result.etag)
+                        applyManifestLocal(parsed)
+                        withContext(Dispatchers.IO) { applyManifestRemote(parsed) }
+                        // 置顶顺序变了才重画首页
+                        if (currentScreen == "recommend" && pinnedBefore != parsed.home?.pinned) {
+                            refreshRecommendSilently()
+                        }
+                    }
+                }
+            }
+            manifest?.app?.let { applyManifestApp(it) }
+        }
     }
 
     /* --------------------------------------------------------- NAS 同步（改造新增） */
@@ -5060,7 +5213,8 @@ class MainActivity : Activity() {
                 }?.cover.orEmpty()
             }
         } else {
-            item?.cover.orEmpty()
+            // 清单置顶条目给了 16:9 横版大图就用它，否则拿竖版海报裁切
+            item?.let { it.hero.ifBlank { it.cover } }.orEmpty()
         }
         val outlineOff = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_HERO)
         val outlineOn = Ui.bg(this@MainActivity, Color.TRANSPARENT, Ui.R_HERO, 0, 3, Ui.ACCENT)
@@ -5074,7 +5228,7 @@ class MainActivity : Activity() {
             foreground = outlineOff
             setOnClickListener {
                 if (entry != null) play(entry.playUrl, entry.title)
-                else if (title.isNotEmpty()) quickPlay(title)
+                else if (title.isNotEmpty()) quickPlay(item?.keyword?.ifBlank { title } ?: title)
             }
             onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
                 v.foreground = if (hasFocus) outlineOn else outlineOff
@@ -5833,7 +5987,9 @@ class MainActivity : Activity() {
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         // 更新胶囊放在观看时长左侧，观看时长永远贴齐内容右边缘（与继续观看卡片右缘对齐）
-        updateCapsule()?.let {
+        val capsuleView = updateCapsule()
+        homeCapsuleShown = capsuleView != null
+        capsuleView?.let {
             header.addView(it, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { rightMargin = dp(12) })
@@ -5846,6 +6002,17 @@ class MainActivity : Activity() {
             }
         } else null
         col.addView(header)
+
+        // 清单下发的公告（notice）：一行小字，不抢遥控器焦点；空串表示没有公告
+        if (prefs.notice.isNotBlank()) {
+            col.addView(TextView(this).apply {
+                text = prefs.notice
+                setTextSize(14f)
+                setTextColor(Ui.TEXT_DIM)
+                maxLines = 2
+                setPadding(dp(4), 0, dp(4), dp(10))
+            })
+        }
 
         /* ---------------- 顶部大图（参考流媒体首页：整块 hero） ---------------- */
         // 历史里没封面的记录先补一轮，否则大图和「继续观看」都会是黑块
@@ -5972,7 +6139,7 @@ class MainActivity : Activity() {
             setSelector(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             adapter = recommendAdapter()
             setOnItemClickListener { _, _, pos, _ ->
-                recommendItems.getOrNull(pos)?.let { quickPlay(it.title) }
+                recommendItems.getOrNull(pos)?.let { quickPlay(it.keyword.ifBlank { it.title }) }
             }
             setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
@@ -6390,7 +6557,7 @@ class MainActivity : Activity() {
             val item = recommendItems[position]
             // 只显示海报 + 片名，不显示评分/年份/集数
             bindKidsPoster(holder, item.cover, item.title)
-            holder.cell.setOnClickListener { quickPlay(item.title) }
+            holder.cell.setOnClickListener { quickPlay(item.keyword.ifBlank { item.title }) }
             return holder.cell
         }
     }

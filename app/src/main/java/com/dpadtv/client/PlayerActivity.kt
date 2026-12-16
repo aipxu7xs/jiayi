@@ -880,7 +880,7 @@ class PlayerActivity : Activity() {
                         // 换集后重新计时：新的一集也该在开场两分钟后有一次互动
                         quizPlayedMs = 0L
                         quizLastPos = -1L
-                        quizTargetMs = QUIZ_FIRST_MS
+                        quizTargetMs = prefs.quizFirstMs.toLong()
                         if (quizShowing) dismissQuiz(false)
                         baseText = labelFor(currentIndex)
                         if (!hasError) {
@@ -2316,8 +2316,9 @@ class PlayerActivity : Activity() {
     private val quizCountdownTick = object : Runnable {
         override fun run() {
             if (!quizShowing || quizAnswered) return
-            val left = QUIZ_AUTO_MS - (android.os.SystemClock.elapsedRealtime() - quizCountdownStart)
-            quizCountBar?.progress = (left.coerceAtLeast(0L) * 100 / QUIZ_AUTO_MS).toInt()
+            val autoMs = prefs.quizAutoMs.toLong()
+            val left = autoMs - (android.os.SystemClock.elapsedRealtime() - quizCountdownStart)
+            quizCountBar?.progress = (left.coerceAtLeast(0L) * 100 / autoMs).toInt()
             quizTimerText?.text = "${((left.coerceAtLeast(0L) + 999) / 1000)} 秒后自动继续"
             if (left <= 0L) {
                 // 没人按键：直接收掉卡片，无缝接着播
@@ -2469,7 +2470,7 @@ class PlayerActivity : Activity() {
         }
         quizPlayedMs = 0L
         quizLastPos = -1L
-        quizTargetMs = QUIZ_EVERY_MS
+        quizTargetMs = prefs.quizEveryMs.toLong()
         if (resume && quizWasPlaying) player?.play()
         updateChrome()
     }
