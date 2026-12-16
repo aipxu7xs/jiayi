@@ -903,36 +903,37 @@ class MainActivity : Activity() {
      * 封面刮削完成前只显示骨架色，不显示占位图；封面本身全程静态，焦点动画只动卡片外框。
      */
     /**
-     * 首页海报墙密度：主流儿童电视首页（宝宝巴士 TV / VIDAA Kids）都是 16:9 横版大卡、每行 4~5 个。
-     * 卡片宽约 186dp，1080p 上 5 列；配合去掉顶部大图，一屏正好三行。
+     * 首页海报墙密度（按 UI 重构交付文档）：固定单卡尺寸 + 自适应列数的 16:9 横屏静态海报墙。
+     * cardWidthDp = 220dp，cols = ((availDp + gap) / (cardWidth + gap)).coerceIn(3, 8)：
+     * 小屏 3~4 列，1080p 4 列，2K/4K 保持同样物理尺寸、只是多放几列，不会等比拉大。
      */
-    private val posterTargetW = 186
-    private val posterGap = 16
-    /** 横版卡的圆角：沿用竖版大卡的 22dp 会把 100dp 高的卡片削成胶囊 */
-    private val posterRadius = 12
+    private val posterTargetW = 220
+    private val posterGap = Ui.GAP_M
+    /** 焦点描边圆角 18dp（交付文档口径），海报骨架圆角用 Ui.R_POSTER */
+    private val posterRadius = 18
 
     private fun homePosterColumns(): Int {
         val wDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
         val avail = wDp - Ui.PAD_H * 2
         val cols = ((avail + posterGap) / (posterTargetW + posterGap)).toInt()
-        return cols.coerceIn(3, 6)
+        return cols.coerceIn(3, 8)
     }
 
     private fun buildKidsPoster(): PosterHolder {
         val cell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(2), dp(4), dp(6))
+            setPadding(dp(8), dp(8), dp(8), dp(10))
             setBackgroundColor(Color.TRANSPARENT)
             clipChildren = false
             clipToPadding = false
         }
         val frame = FrameLayout(this).apply {
-            background = Ui.skeletonBg(this@MainActivity, posterRadius)
+            background = Ui.skeletonBg(this@MainActivity, Ui.R_POSTER)
             clipToOutline = true
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
                     outline.setRoundRect(
-                        0, 0, view.width, view.height, dp(posterRadius).toFloat(),
+                        0, 0, view.width, view.height, dp(Ui.R_POSTER).toFloat(),
                     )
                 }
             }
@@ -946,14 +947,13 @@ class MainActivity : Activity() {
         cell.addView(frame, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, kidsPosterImageHeightPx()))
         val title = TextView(this).apply {
-            setTextSize(13f)
+            setTextSize(15f)
             setTextColor(Ui.TEXT)
-            paint.isFakeBoldText = true
+            setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             isSingleLine = true
-            gravity = Gravity.CENTER_HORIZONTAL
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(5), 0, 0)
+            setPadding(dp(4), dp(10), dp(4), 0)
         }
         cell.addView(title, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -964,7 +964,7 @@ class MainActivity : Activity() {
         return holder
     }
 
-    /** 16:9 横版海报高度：列宽 = 屏宽 - 左右留白 - 列间距，再扣掉卡片内边距 */
+    /** 16:9 横版海报高度：列宽 = 屏宽 - 左右留白 - 列间距，再扣掉卡片左右内边距 */
     private fun homePosterColWidthPx(): Int {
         val w = resources.displayMetrics.widthPixels
         val cols = homePosterColumns()
@@ -972,8 +972,8 @@ class MainActivity : Activity() {
     }
 
     private fun kidsPosterImageHeightPx(): Int {
-        val imgW = (homePosterColWidthPx() - dp(8)).coerceAtLeast(dp(120))
-        return (imgW * 9f / 16f).toInt()
+        val imgW = (homePosterColWidthPx() - dp(16)).coerceAtLeast(dp(120))
+        return (imgW * 9f / 16f).toInt().coerceAtLeast(dp(118))
     }
 
     private fun bindKidsPoster(holder: PosterHolder, cover: String, title: String) {
@@ -1124,7 +1124,9 @@ class MainActivity : Activity() {
         if (homePosterRowHeightPx <= 0) {
             val probe = buildKidsPoster().cell
             probe.measure(
-                View.MeasureSpec.makeMeasureSpec(dp(240), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(
+                    homePosterColWidthPx(), View.MeasureSpec.EXACTLY,
+                ),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
             )
             homePosterRowHeightPx = probe.measuredHeight.coerceAtLeast(dp(100))
@@ -5638,18 +5640,18 @@ class MainActivity : Activity() {
             }
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(4), dp(2), dp(4), dp(6))
+                setPadding(dp(8), dp(8), dp(8), dp(10))
                 setBackgroundColor(Color.TRANSPARENT)
                 clipChildren = false
                 clipToPadding = false
             }
             val frame = FrameLayout(this).apply {
-                background = Ui.skeletonBg(this@MainActivity, posterRadius)
+                background = Ui.skeletonBg(this@MainActivity, Ui.R_POSTER)
                 clipToOutline = true
                 outlineProvider = object : android.view.ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: android.graphics.Outline) {
                         outline.setRoundRect(
-                            0, 0, view.width, view.height, dp(posterRadius).toFloat(),
+                            0, 0, view.width, view.height, dp(Ui.R_POSTER).toFloat(),
                         )
                     }
                 }
@@ -5710,14 +5712,13 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, imgH))
             cell.addView(TextView(this).apply {
                 text = h.title
-                setTextSize(13f)
+                setTextSize(15f)
                 setTextColor(Ui.TEXT)
-                paint.isFakeBoldText = true
+                setTypeface(typeface, Typeface.BOLD)
                 maxLines = 1
                 isSingleLine = true
-                gravity = Gravity.CENTER_HORIZONTAL
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                setPadding(0, dp(5), 0, 0)
+                setPadding(dp(4), dp(10), dp(4), 0)
             }, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             outer.addView(cell, FrameLayout.LayoutParams(
@@ -5728,7 +5729,7 @@ class MainActivity : Activity() {
             }
             outer.addView(ring, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                setMargins(dp(2), dp(1), dp(2), dp(4))
+                setMargins(dp(5), dp(5), dp(5), dp(7))
             })
             outer.setOnFocusChangeListener { _, hasFocus ->
                 ring.visibility = if (hasFocus) View.VISIBLE else View.GONE
@@ -5934,7 +5935,7 @@ class MainActivity : Activity() {
         val tint: Int
         when {
             limit <= 0 -> {
-                subtitle = "不限时长"
+                subtitle = "今日观看"
                 tint = ACCENT
             }
             ms >= limit * 60_000L -> {
@@ -5986,7 +5987,8 @@ class MainActivity : Activity() {
         texts.addView(TextView(this).apply {
             text = st.title
             setTextSize(14f)
-            setTextColor(TEXT_COLOR)
+            setTextColor(Ui.TEXT)
+            setTypeface(typeface, Typeface.BOLD)
             isSingleLine = true
         })
         texts.addView(TextView(this).apply {
