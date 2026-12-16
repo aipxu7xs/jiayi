@@ -64,6 +64,7 @@ class MainActivity : Activity() {
      * cover 字段以 "pin:" 开头，渲染时直接映射到本地 drawable。
      */
     private val pinnedAnimeSpecs = listOf(
+        "小鸡Jaki和它的朋友" to "pin:13",
         "小鸡JaKi在哪儿" to "pin:01",
         "宝贝多米" to "pin:02",
         "工程车乐园" to "pin:03",
@@ -79,6 +80,7 @@ class MainActivity : Activity() {
     )
 
     private val pinnedCoverRes = mapOf(
+        "pin:13" to R.drawable.pin_13,
         "pin:01" to R.drawable.pin_01,
         "pin:02" to R.drawable.pin_02,
         "pin:03" to R.drawable.pin_03,
@@ -91,6 +93,12 @@ class MainActivity : Activity() {
         "pin:10" to R.drawable.pin_10,
         "pin:11" to R.drawable.pin_11,
         "pin:12" to R.drawable.pin_12,
+    )
+
+    /** 置顶条目的大图用横版剧照，避免竖版海报铺满 hero 时过度裁切发糊；没配横版就用竖版 */
+    private val pinnedHeroRes = mapOf(
+        "pin:13" to R.drawable.pin_hero_13,
+        "pin:01" to R.drawable.pin_hero_01,
     )
 
     private fun pinNormTitle(s: String): String =
@@ -5330,8 +5338,8 @@ class MainActivity : Activity() {
             ).apply { leftMargin = dp(300) })
         }
         if (cover.startsWith("pin:")) {
-            // 置顶条目的内置海报：首部用横版剧照，避免竖版海报铺满大图时过度裁切发糊
-            val res = if (cover == "pin:01") R.drawable.pin_hero_01 else pinnedCoverRes[cover] ?: 0
+            // 置顶条目的内置海报：配了横版剧照就用横版，否则用竖版
+            val res = pinnedHeroRes[cover] ?: pinnedCoverRes[cover] ?: 0
             if (res != 0) bg.setImageResource(res)
         } else if (cover.isNotBlank()) {
             imageLoader.load(cover, dp(1200), dp(420)) { bmp ->
