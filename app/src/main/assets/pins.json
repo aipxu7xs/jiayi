@@ -1,0 +1,354 @@
+{
+  "schema": 1,
+  "updatedAt": "2026-12-16T15:51:08+08:00",
+  "pins": [
+    {
+      "title": "小鸡Jaki和它的朋友",
+      "desc": "剧情简介暂缺，敬请期待",
+      "year": "",
+      "area": "",
+      "typeName": "",
+      "remarks": "已完结",
+      "sources": [
+        {
+          "name": "量子",
+          "url": "https://cj.lziapi.com/api.php/provide/vod",
+          "vodId": "124889",
+          "episodes": 21
+        },
+        {
+          "name": "量子备用",
+          "url": "https://cj.lzcaiji.com/api.php/provide/vod",
+          "vodId": "124889",
+          "episodes": 21
+        },
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "633540734556897285",
+          "episodes": 21
+        }
+      ]
+    },
+    {
+      "title": "小鸡JaKi在哪儿",
+      "desc": "剧情简介暂缺，敬请期待",
+      "year": "",
+      "area": "",
+      "typeName": "",
+      "remarks": "已完结",
+      "sources": [
+        {
+          "name": "量子",
+          "url": "https://cj.lziapi.com/api.php/provide/vod",
+          "vodId": "124889",
+          "episodes": 21
+        },
+        {
+          "name": "量子备用",
+          "url": "https://cj.lzcaiji.com/api.php/provide/vod",
+          "vodId": "124889",
+          "episodes": 21
+        },
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "633540734556897285",
+          "episodes": 21
+        }
+      ]
+    },
+    {
+      "title": "宝贝多米",
+      "desc": "《宝贝多米益智乐园 第四季》是由“乐擎”品牌继《宝贝多米益智乐园》第1、2、3季之后，倾力打造的又一部益智类3D动画短片。第四季延续了前三季的启蒙理念，并进一步拓展了学习视野，为孩子带来更为丰富的认知体验。在持续深耕数字认知、色彩辨识、图形识别和动物世界等经典主题的基础上，新增了生活常识、自然探索和社交启蒙等多元话题，引导孩子在快乐中积累知识，全面提升认知能",
+      "year": "",
+      "area": "中国大陆",
+      "typeName": "动画",
+      "remarks": "已完结",
+      "sources": [
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "632888613767479300",
+          "episodes": 189
+        }
+      ]
+    },
+    {
+      "title": "工程车乐园",
+      "desc": "工程车世界是什么样的呢？我们一起去探索吧！",
+      "year": "2021",
+      "area": "中国大陆",
+      "typeName": "中国动漫",
+      "remarks": "第82集",
+      "sources": [
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "636729428503691284",
+          "episodes": 25
+        },
+        {
+          "name": "红牛",
+          "url": "https://www.hongniuzy2.com/api.php/provide/vod",
+          "vodId": "143079",
+          "episodes": 82
+        },
+        {
+          "name": "光速",
+          "url": "https://api.guangsuapi.com/api.php/provide/vod",
+          "vodId": "175098",
+          "episodes": 82
+        },
+        {
+          "name": "新浪",
+          "url": "https://api.xinlangapi.com/xinlangapi.php/provide/vod",
+          "vodId": "183569",
+          "episodes": 82
+        }
+      ]
+    },
+    {
+      "title": "趣趣知知鸟",
+      "desc": "特别适合3岁以下儿童学习和生活的启蒙。动画片以4只呆萌的知更鸟为主角，讲述了它们有趣的冒险生活。故事发生的场景简单，角色单纯，对话设计日常化，旁白解说童趣满满，画风也 ...",
+      "year": "2024",
+      "area": "美国",
+      "typeName": "儿童,其他",
+      "remarks": "50集全",
+      "sources": [
+        {
+          "name": "秒播",
+          "url": "https://api.zeqaht.com/api.php/provide/vod",
+          "vodId": "124809",
+          "episodes": 50
+        }
+      ]
+    },
+    {
+      "title": "天线宝宝",
+      "desc": "《天线宝宝》（英语：Teletubbies），香港译《天线得得B》，是英国广播公司（BBC）与RagDoll公司制作的幼儿节目，发行于1997年到2001年，主要观众对象是一到四岁的儿童。讲述了丁丁、迪西、拉拉、波四个小伙伴的故事。 《天线宝宝》（英语：Teletubbies），香港译《天线得得B》，是英国广播公司（BBC）与RagDoll公司制作的幼儿节目",
+      "year": "1997",
+      "area": "英国",
+      "typeName": "欧美动漫",
+      "remarks": "已完结",
+      "sources": [
+        {
+          "name": "天堂",
+          "url": "https://api.dyttcj.com/api.php/provide/vod",
+          "vodId": "22644",
+          "episodes": 130
+        },
+        {
+          "name": "非凡",
+          "url": "https://api.ffzyapi.com/api.php/provide/vod",
+          "vodId": "37501",
+          "episodes": 130
+        },
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "630308799315771394",
+          "episodes": 130
+        },
+        {
+          "name": "非凡备用",
+          "url": "https://ffzy5.tv/api.php/provide/vod",
+          "vodId": "37501",
+          "episodes": 130
+        }
+      ]
+    },
+    {
+      "title": "花园宝宝",
+      "desc": "本片全部采用高清电影胶片摄制，由「天线宝宝」原班团队倾力打造，制作人安伍德Ann Wood再度如「天线宝宝」一般，在英国开辟出一片美丽的花园，园中是精心设计的人偶及高技术的动画呈现。幼儿观众很容易就会被色彩鲜艳的花园、逼真的动画，和逗趣的人物吸引。 与一般幼儿节目不同，「花园宝宝」的特色是完全看不出要「教」幼儿什么东西，而是给1到5岁的幼儿一段好奇探索的欢乐",
+      "year": "2007",
+      "area": "英国",
+      "typeName": "动画 / 家庭",
+      "remarks": "已完结",
+      "sources": [
+        {
+          "name": "量子",
+          "url": "https://cj.lziapi.com/api.php/provide/vod",
+          "vodId": "43636",
+          "episodes": 100
+        },
+        {
+          "name": "量子备用",
+          "url": "https://cj.lzcaiji.com/api.php/provide/vod",
+          "vodId": "43636",
+          "episodes": 100
+        },
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "630936426493509636",
+          "episodes": 100
+        },
+        {
+          "name": "秒播",
+          "url": "https://api.zeqaht.com/api.php/provide/vod",
+          "vodId": "136736",
+          "episodes": 100
+        }
+      ]
+    },
+    {
+      "title": "尼欧欧",
+      "desc": "尼欧欧，想象大爆发！每当遇到问题，尼欧欧开启奇思妙想，在童趣世界里自由探索、拆解问题、尝试方法。剧集轻松幽默，角色滑稽可爱，以陪伴式旁白引导孩子主动观察、自主学习，一起守护宝贝最珍贵的想象力与共情力。",
+      "year": "2026",
+      "area": "中国大陆",
+      "typeName": "动画",
+      "remarks": "更新至52集",
+      "sources": [
+        {
+          "name": "量子",
+          "url": "https://cj.lziapi.com/api.php/provide/vod",
+          "vodId": "142537",
+          "episodes": 52
+        },
+        {
+          "name": "量子备用",
+          "url": "https://cj.lzcaiji.com/api.php/provide/vod",
+          "vodId": "142537",
+          "episodes": 52
+        },
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "630916489876078596",
+          "episodes": 52
+        },
+        {
+          "name": "麒麟",
+          "url": "https://www.qlys.cc/api.php/provide/vod",
+          "vodId": "155178",
+          "episodes": 52
+        }
+      ]
+    },
+    {
+      "title": "瑞奇宝宝",
+      "desc": "《瑞奇宝宝》是专为学龄前儿童研发的动画短片，涵盖了儿童心理学家和国际早教专家根据不同月龄而精心设计的早教知识；以寓教于乐的“故事+儿歌+游戏”的模式，陪伴孩子开启4Q天赋：IQ（认知和探索）、EQ（情绪和社交）、AQ（艺术和创意）、MQ（运动和作息）。每集动画都是一个独立的小故事，由故事和儿歌两部分组成；有趣的故事情节和活泼轻快的儿歌能够轻松吸引到宝宝们的注",
+      "year": "",
+      "area": "俄罗斯",
+      "typeName": "动画 / 家庭 / 短片",
+      "remarks": "已完结",
+      "sources": [
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "633486553460506629",
+          "episodes": 104
+        },
+        {
+          "name": "量子",
+          "url": "https://cj.lziapi.com/api.php/provide/vod",
+          "vodId": "30647",
+          "episodes": 52
+        },
+        {
+          "name": "量子备用",
+          "url": "https://cj.lzcaiji.com/api.php/provide/vod",
+          "vodId": "30647",
+          "episodes": 52
+        },
+        {
+          "name": "秒播",
+          "url": "https://api.zeqaht.com/api.php/provide/vod",
+          "vodId": "115438",
+          "episodes": 52
+        }
+      ]
+    },
+    {
+      "title": "玛莎和熊",
+      "desc": "《玛莎和熊》是俄罗斯家喻户晓的系列动画片，可爱、伶俐的玛莎和憨态可掬的大熊以充满了童趣的故事、热闹轻松的情节和活泼顽皮的表演。",
+      "year": "",
+      "area": "俄罗斯",
+      "typeName": "冒险 / 动画 / 喜剧 / 家庭 / 奇幻 / 短片",
+      "remarks": "全26集",
+      "sources": [
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "629662110485315589",
+          "episodes": 43
+        },
+        {
+          "name": "新浪",
+          "url": "https://api.xinlangapi.com/xinlangapi.php/provide/vod",
+          "vodId": "180508",
+          "episodes": 26
+        },
+        {
+          "name": "光速",
+          "url": "https://api.guangsuapi.com/api.php/provide/vod",
+          "vodId": "173455",
+          "episodes": 26
+        },
+        {
+          "name": "金鹰2",
+          "url": "https://jinyingzy.com/api.php/provide/vod",
+          "vodId": "46412",
+          "episodes": 26
+        }
+      ]
+    },
+    {
+      "title": "宝贝赳赳",
+      "desc": "适龄启蒙，亲子共读。通过爸爸妈妈给孩子们讲绘本而展开，从寓言到成语、世界童话到民间故事；每一个都能汲取正向品格。《龟兔赛跑》中学会坚持、不骄傲，《亡羊补牢》中学会知错就改。同时为亲子共处与阅读提供参考。",
+      "year": "2019",
+      "area": "中国大陆",
+      "typeName": "动画",
+      "remarks": "已完结",
+      "sources": [
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "629723200892174341",
+          "episodes": 134
+        },
+        {
+          "name": "天堂",
+          "url": "https://api.dyttcj.com/api.php/provide/vod",
+          "vodId": "54619",
+          "episodes": 52
+        },
+        {
+          "name": "红牛",
+          "url": "https://www.hongniuzy2.com/api.php/provide/vod",
+          "vodId": "143426",
+          "episodes": 52
+        }
+      ]
+    },
+    {
+      "title": "依娜和恰恰",
+      "desc": "本片子其实并不长，但主要延续了前一季的风格。跟依娜和恰恰一起品尝中华美食、体验传统游戏，让孩子在熟悉的日常生活中快乐成长，探索世界的同时培养同理心与责任感。",
+      "year": "",
+      "area": "中国大陆",
+      "typeName": "动画 / 剧情 / 家庭 / 音乐 / 短片",
+      "remarks": "更新至19集",
+      "sources": [
+        {
+          "name": "巨量",
+          "url": "https://api.juliang.live/api/provide/vod",
+          "vodId": "632586321889787908",
+          "episodes": 249
+        },
+        {
+          "name": "天堂",
+          "url": "https://api.dyttcj.com/api.php/provide/vod",
+          "vodId": "72207",
+          "episodes": 150
+        },
+        {
+          "name": "电影天堂",
+          "url": "https://caiji.dyttzyapi.com/api.php/provide/vod",
+          "vodId": "72207",
+          "episodes": 150
+        }
+      ]
+    }
+  ]
+}

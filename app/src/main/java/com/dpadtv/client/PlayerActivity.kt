@@ -718,34 +718,79 @@ class PlayerActivity : Activity() {
             var errMsg = ""
             try {
                 val api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
-                // 优先 App 直连采集站（快、命中即停）；服务端聚合搜索慢且可能不可用，放兜底。
-                // 第一选择的源（NAS）排在最前，有结果就不再查其它源
                 val priorityUrls = prefs.prioritySourceUrlSet()
-                var items = runCatching { api.localSearch(title, sources, priorityUrls).items }
-                    .getOrDefault(emptyList())
-                if (items.isEmpty()) {
-                    items = runCatching { api.search(title, sources).items }
-                        .getOrDefault(emptyList())
-                }
                 // 选片优先级：完全同名 > 剧集动画 > 名称最短（防止把真人电影当成动画片）
-                val related = items.filter { it.name.contains(title) || title.contains(it.name) }
-                val isSeries = { s: SearchItem ->
-                    Regex("集|完结|连载").containsMatchIn(s.remarks) ||
-                        Regex("第.{1,3}季|全\\d+集|TV版|动画").containsMatchIn(s.name)
+                val pickHit = { items: List<SearchItem> ->
+                    val related = items.filter { it.name.contains(title) || title.contains(it.name) }
+                    val isSeries = { s: SearchItem ->
+                        Regex("集|完结|连载").containsMatchIn(s.remarks) ||
+                            Regex("第.{1,3}季|全\\d+集|TV版|动画").containsMatchIn(s.name)
+                    }
+                    related.firstOrNull { it.name.trim() == title.trim() }
+                        ?: related.firstOrNull(isSeries)
+                        ?: related.minByOrNull { it.name.length }
                 }
-                val hit = related.firstOrNull { it.name.trim() == title.trim() }
-                    ?: related.firstOrNull(isSeries)
-                    ?: related.minByOrNull { it.name.length }
-                if (hit != null) {
-                    hitName = hit.name
-                    hitPic = hit.pic
-                    val src = sources.firstOrNull { it.url == hit.sourceUrl }
-                        ?: SourceConfig(hit.sourceName, hit.sourceUrl)
-                    episodes = runCatching { api.detail(hit.vodId, src).episodes }
-                        .getOrElse {
-                            runCatching { api.localDetail(hit.vodId, src).episodes }
-                                .getOrDefault(emptyList())
+                val episodesOf = { vodId: String, src: SourceConfig ->
+                    runCatching { api.detail(vodId, src).episodes }
+                        .getOrElse { runCatching { api.localDetail(vodId, src).episodes }.getOrDefault(emptyList()) }
+                }
+
+                // 0）第一选择的源（NAS）：有数据就用它，没有再往下走
+                if (priorityUrls.isNotEmpty()) {
+                    val only = sources.filter { it.url in priorityUrls }
+                    if (only.isNotEmpty()) {
+                        val hit = pickHit(runCatching { api.localSearch(title, only, priorityUrls).items }
+                            .getOrDefault(emptyList()))
+                        if (hit != null) {
+                            val src = only.firstOrNull { it.url == hit.sourceUrl }
+                                ?: SourceConfig(hit.sourceName, hit.sourceUrl)
+                            val eps = episodesOf(hit.vodId, src)
+                            if (eps.isNotEmpty()) {
+                                episodes = eps
+                                hitName = hit.name
+                                hitPic = hit.pic
+                            }
                         }
+                    }
+                }
+
+                // 1）包内预置：置顶动画的片源和 vodId 已经写死在包里，直接取分集，不用全网搜
+                if (episodes.isEmpty()) {
+                    val preset = PinnedData.find(this, title)
+                    if (preset != null) {
+                        for (ps in preset.sources) {
+                            // 只用家长启用中的源：预置里停用的源跳过，全部不可用再回退搜索
+                            val src = sources.firstOrNull { it.url == ps.url } ?: continue
+                            val eps = episodesOf(ps.vodId, src)
+                            if (eps.isNotEmpty()) {
+                                episodes = eps
+                                hitName = preset.title
+                                break
+                            }
+                        }
+                        android.util.Log.i(
+                            "DpadTVPins",
+                            "预置命中「$title」：${if (episodes.isEmpty()) "全部不可用，回退搜索" else "${episodes.size} 集"}",
+                        )
+                    }
+                }
+
+                // 2）兜底：现场搜片源（先 App 直连采集站，服务端聚合放最后）
+                if (episodes.isEmpty()) {
+                    var items = runCatching { api.localSearch(title, sources, priorityUrls).items }
+                        .getOrDefault(emptyList())
+                    if (items.isEmpty()) {
+                        items = runCatching { api.search(title, sources).items }
+                            .getOrDefault(emptyList())
+                    }
+                    val hit = pickHit(items)
+                    if (hit != null) {
+                        hitName = hit.name
+                        hitPic = hit.pic
+                        val src = sources.firstOrNull { it.url == hit.sourceUrl }
+                            ?: SourceConfig(hit.sourceName, hit.sourceUrl)
+                        episodes = episodesOf(hit.vodId, src)
+                    }
                 }
             } catch (e: Exception) {
                 errMsg = e.message ?: "网络错误"

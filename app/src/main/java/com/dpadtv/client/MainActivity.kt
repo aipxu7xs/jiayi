@@ -331,6 +331,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        // 置顶动画的片源 / 集数 / 简介随包内置（assets/pins.json），启动就读好，首页和点播都不用等联网
+        PinnedData.load(this)
         // 服务器、订阅、清单地址都随包内置（local.properties → BuildConfig）：第一次打开不用手输任何东西。
         // 内置订阅按顺序补齐（靠前的是第一选择），已经有的订阅和用户改过的启停状态一律不动。
         if (prefs.serverUrl.isEmpty() && BuildConfig.DEFAULT_URL.isNotBlank()) {
@@ -5972,7 +5974,8 @@ class MainActivity : Activity() {
         val rawTitle = entry?.title ?: item?.title.orEmpty()
         val seriesTitle = rawTitle.substringBefore(" · 第").trim()
         val episodeNo = Regex("第\\s*(\\d+)\\s*集").find(rawTitle)?.groupValues?.getOrNull(1)
-        val total = prefs.episodeTotalOf(seriesTitle)
+        val total = prefs.episodeTotalOf(seriesTitle).takeIf { it > 0 }
+            ?: PinnedData.episodesOf(this, seriesTitle)
         val episodeLine = when {
             episodeNo != null && total > 0 -> "第 $episodeNo 集 / 共 $total 集"
             episodeNo != null -> "第 $episodeNo 集"
@@ -6083,6 +6086,42 @@ class MainActivity : Activity() {
                 setPadding(0, dp(4), 0, 0)
             }, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        // 没有观看记录时：直接用包内预置的年份 / 地区 / 集数 / 简介，不等联网刮削
+        if (!hasResume) {
+            val preset = PinnedData.find(this, seriesTitle)
+            if (preset != null) {
+                val metaLine = listOf(
+                    preset.year,
+                    preset.area,
+                    // 上面已经有一行「共 N 集」就不再重复
+                    if (episodeLine.isBlank() && preset.episodes > 0) "共 ${preset.episodes} 集" else "",
+                ).filter { it.isNotBlank() }.joinToString("  ·  ")
+                if (metaLine.isNotBlank()) {
+                    info.addView(TextView(this).apply {
+                        text = metaLine
+                        setTextSize(13f)
+                        setTextColor(Ui.TEXT_DIM)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, dp(6), 0, 0)
+                    }, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                }
+                // 采集站没给简介时会塞一句「简介暂缺」，这种占位文案不显示
+                if (preset.desc.isNotBlank() && !preset.desc.contains("暂缺")) {
+                    info.addView(TextView(this).apply {
+                        text = preset.desc
+                        setTextSize(12f)
+                        setTextColor(Ui.TEXT_FAINT)
+                        maxLines = 2
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(0, dp(4), 0, 0)
+                    }, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                }
+            }
         }
 
         val pct = if (hasResume && entry!!.durationMs > 0) {
@@ -7127,8 +7166,11 @@ class MainActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val holder = (convertView?.tag as? PosterHolder) ?: buildKidsPoster()
             val item = recommendItems[position]
-            // 只显示海报 + 片名 + 角标（历史里看过的集数），不显示评分/年份
-            bindKidsPoster(holder, item.cover, item.title, homeEpisodeBadges[item.title].orEmpty())
+            // 只显示海报 + 片名 + 角标：看过的显示「第 N 集」，没看过但包内有预置的显示总集数
+            val badgeText = homeEpisodeBadges[item.title]
+                ?: PinnedData.episodesOf(this@MainActivity, item.title).takeIf { it > 0 }?.let { "共 $it 集" }
+                ?: ""
+            bindKidsPoster(holder, item.cover, item.title, badgeText)
             holder.cell.setOnClickListener { quickPlay(item.keyword.ifBlank { item.title }) }
             return holder.cell
         }
