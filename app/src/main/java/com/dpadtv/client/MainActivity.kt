@@ -894,21 +894,37 @@ class MainActivity : Activity() {
      * 首页海报墙卡片（儿童向）：2:3 大海报 + 骨架占位 + 15sp 暖白片名。
      * 封面刮削完成前只显示骨架色，不显示占位图；封面本身全程静态，焦点动画只动卡片外框。
      */
+    /**
+     * 首页海报墙密度：卡片宽度固定在 82dp 左右，列数按屏宽算（1080p 上是 10 列）。
+     * 之前 4 列大卡一屏只能看一行不到，现在一屏能看 4 行左右。
+     */
+    private val posterTargetW = 82
+    private val posterGap = 14
+    /** 小卡片的圆角：沿用大卡片的 22dp 会把 82dp 宽的卡片削成胶囊 */
+    private val posterRadius = 10
+
+    private fun homePosterColumns(): Int {
+        val wDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
+        val avail = wDp - Ui.PAD_H * 2
+        val cols = ((avail + posterGap) / (posterTargetW + posterGap)).toInt()
+        return cols.coerceIn(4, 12)
+    }
+
     private fun buildKidsPoster(): PosterHolder {
         val cell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(8), dp(8), dp(10))
+            setPadding(dp(4), dp(4), dp(4), dp(6))
             setBackgroundColor(Color.TRANSPARENT)
             clipChildren = false
             clipToPadding = false
         }
         val frame = FrameLayout(this).apply {
-            background = Ui.skeletonBg(this@MainActivity, Ui.R_POSTER)
+            background = Ui.skeletonBg(this@MainActivity, posterRadius)
             clipToOutline = true
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
                     outline.setRoundRect(
-                        0, 0, view.width, view.height, dp(Ui.R_POSTER).toFloat(),
+                        0, 0, view.width, view.height, dp(posterRadius).toFloat(),
                     )
                 }
             }
@@ -922,14 +938,14 @@ class MainActivity : Activity() {
         cell.addView(frame, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, kidsPosterImageHeightPx()))
         val title = TextView(this).apply {
-            setTextSize(15f)
+            setTextSize(13f)
             setTextColor(Ui.TEXT)
             paint.isFakeBoldText = true
             maxLines = 1
             isSingleLine = true
             gravity = Gravity.CENTER_HORIZONTAL
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(5), 0, 0)
         }
         cell.addView(title, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -940,11 +956,12 @@ class MainActivity : Activity() {
         return holder
     }
 
-    /** 2:3 海报高度：首页固定 4 列，列宽 = 屏宽 - 左右留白 - 3 个列间距 */
+    /** 2:3 海报高度：列宽 = 屏宽 - 左右留白 - 列间距，再扣掉卡片内边距 */
     private fun kidsPosterImageHeightPx(): Int {
         val w = resources.displayMetrics.widthPixels
-        val colW = (w - dp(Ui.PAD_H) * 2 - dp(Ui.GAP_M) * 3) / 4
-        val imgW = (colW - dp(16)).coerceAtLeast(dp(120))
+        val cols = homePosterColumns()
+        val colW = (w - dp(Ui.PAD_H) * 2 - dp(posterGap) * (cols - 1)) / cols
+        val imgW = (colW - dp(8)).coerceAtLeast(dp(48))
         return (imgW * 1.5f).toInt()
     }
 
@@ -960,7 +977,7 @@ class MainActivity : Activity() {
             pinnedCoverRes[cover]?.let { holder.img.setImageResource(it) }
             return
         }
-        imageLoader.load(cover, dp(360), dp(540)) { bmp ->
+        imageLoader.load(cover, dp(220), dp(330)) { bmp ->
             if (holder.img.tag == cover && bmp != null) holder.img.setImageBitmap(bmp)
         }
     }
@@ -1099,10 +1116,10 @@ class MainActivity : Activity() {
                 View.MeasureSpec.makeMeasureSpec(dp(240), View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
             )
-            homePosterRowHeightPx = probe.measuredHeight.coerceAtLeast(dp(150))
+            homePosterRowHeightPx = probe.measuredHeight.coerceAtLeast(dp(100))
         }
-        // GridView 在首次 onMeasure 前 getNumColumns() 返回 0，不能直接用，首页固定 4 列
-        val cols = grid.numColumns.takeIf { it > 1 } ?: 4
+        // GridView 在首次 onMeasure 前 getNumColumns() 返回 0，不能直接用，按屏宽算出来的列数兜底
+        val cols = grid.numColumns.takeIf { it > 1 } ?: homePosterColumns()
         val rows = ((count + cols - 1) / cols).coerceAtLeast(1)
         return grid.paddingTop + grid.paddingBottom +
             rows * homePosterRowHeightPx + (rows - 1) * grid.verticalSpacing
@@ -6170,10 +6187,10 @@ class MainActivity : Activity() {
 
         selectedPosterCell = null
         var pageScrollRef: android.widget.ScrollView? = null
-        // 首页海报墙固定 4 列、2:3 大海报，列间距统一走 Ui.GAP_M
-        val grid = posterGrid(4).apply {
-            horizontalSpacing = dp(Ui.GAP_M)
-            verticalSpacing = dp(Ui.GAP_M)
+        // 首页海报墙：列数按屏宽算（1080p 上 10 列 2:3），一屏能看到 4 行左右
+        val grid = posterGrid(homePosterColumns()).apply {
+            horizontalSpacing = dp(posterGap)
+            verticalSpacing = dp(posterGap)
             setSelector(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             adapter = recommendAdapter()
             setOnItemClickListener { _, _, pos, _ ->
@@ -6184,9 +6201,9 @@ class MainActivity : Activity() {
                     parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long,
                 ) {
                     val old = selectedPosterCell
-                    if (old != null && old !== view) highlightPosterCell(old, false, Ui.R_CARD)
+                    if (old != null && old !== view) highlightPosterCell(old, false, posterRadius)
                     selectedPosterCell = view
-                    if (view != null) highlightPosterCell(view, hasFocus(), Ui.R_CARD)
+                    if (view != null) highlightPosterCell(view, hasFocus(), posterRadius)
                     val g = parent as? android.widget.GridView
                     val sc = pageScrollRef
                     if (g != null && sc != null && view != null && hasFocus()) {
