@@ -108,6 +108,18 @@ class Prefs(ctx: Context) {
         sp.edit().remove("pos:" + playUrl.hashCode()).apply()
     }
 
+    /**
+     * 一部动画的总集数：播放页拿到分集列表后顺手记下来，
+     * 首页「继续看」大卡才能写「第 6 集 / 共 26 集」，不用每次回首页再联网查一次。
+     */
+    fun saveEpisodeTotal(title: String, total: Int) {
+        if (title.isBlank() || total <= 0) return
+        sp.edit().putInt("eptotal:" + title.trim(), total).apply()
+    }
+
+    fun episodeTotalOf(title: String): Int =
+        if (title.isBlank()) 0 else sp.getInt("eptotal:" + title.trim(), 0)
+
     /* --------------------------------------------------------------- 直播源 */
 
     /**

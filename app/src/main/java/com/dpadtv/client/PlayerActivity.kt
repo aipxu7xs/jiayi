@@ -164,6 +164,7 @@ class PlayerActivity : Activity() {
     private var itemTitles: List<String> = emptyList()
     private var currentIndex = 0
     private var seriesTitle = ""
+    private var requestTitle = ""
     private var baseText = ""
     private var pendingSeek = -1L
     private var hasError = false
@@ -277,6 +278,8 @@ class PlayerActivity : Activity() {
         urls = intent.getStringArrayListExtra(EXTRA_URLS)?.toMutableList() ?: mutableListOf()
         currentIndex = intent.getIntExtra(EXTRA_INDEX, 0).coerceIn(0, (urls.size - 1).coerceAtLeast(0))
         seriesTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+        // 首页点海报进来时用的片名：后面会被采集站命中的名字覆盖，总集数要按首页片名也记一份
+        requestTitle = seriesTitle
         itemTitles = intent.getStringArrayListExtra(EXTRA_ITEM_TITLES)?.toList().orEmpty()
         coverUrl = intent.getStringExtra(EXTRA_COVER).orEmpty()
         pendingTitle = intent.getStringExtra(EXTRA_PENDING_TITLE).orEmpty()
@@ -600,6 +603,10 @@ class PlayerActivity : Activity() {
             showFatalMessage("没有可播放的地址\n按返回键换一个")
             return
         }
+        // 记下总集数：首页「继续看」大卡要写「第 6 集 / 共 26 集」。
+        // 首页片名和采集站命中名可能不同，两个都记，首页按自己的片名才查得到。
+        prefs.saveEpisodeTotal(seriesTitle, episodes.size)
+        prefs.saveEpisodeTotal(requestTitle, episodes.size)
         urls = episodes.toMutableList()
         urlsResolved = BooleanArray(urls.size) { isDirectMediaUrl(urls[it]) }
         currentIndex = startIndex.coerceIn(0, urls.lastIndex)
