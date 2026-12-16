@@ -100,13 +100,24 @@ class MainActivity : Activity() {
     private var manifest: Manifest? = null
 
     /** 首页动画推荐统一入口：指定动画固定置顶，后面的服务端推荐照原顺序保留。
-     *  清单 home.pinned 给了条目就用清单的（顺序即展示顺序），否则退回内置的 12 部。 */
+     *
+     *  内置的 12 部是硬性要求，永远排最前、顺序固定；清单 home.pinned 可以覆盖其中某一部的
+     *  封面/搜索词/横版大图，也可以追加自己的置顶（接在 12 部之后、其它推荐之前）。
+     *  清单没给、给了空数组、或者解析失败，都不会让这 12 部消失。 */
     private fun applyPinnedAnime(type: String, items: List<DoubanItem>): List<DoubanItem> {
         if (type != "anime") return items
-        val specs: List<Triple<String, String, ManifestPinned?>> = manifest?.home?.pinned
-            ?.take(12)
-            ?.map { Triple(it.title, it.cover, it) }
-            ?: pinnedAnimeSpecs.map { (title, cover) -> Triple(title, cover, null) }
+        val fromManifest = manifest?.home?.pinned.orEmpty().associateBy { pinNormTitle(it.title) }
+        val specs = ArrayList<Triple<String, String, ManifestPinned?>>()
+        val seen = HashSet<String>()
+        pinnedAnimeSpecs.forEach { (title, cover) ->
+            val key = pinNormTitle(title)
+            seen.add(key)
+            val m = fromManifest[key]
+            specs.add(Triple(m?.title ?: title, m?.cover ?: cover, m))
+        }
+        manifest?.home?.pinned.orEmpty().take(12).forEach { p ->
+            if (seen.add(pinNormTitle(p.title))) specs.add(Triple(p.title, p.cover, p))
+        }
         val pinnedNorms = specs.map { pinNormTitle(it.first) }.toSet()
         val rest = items.filter { pinNormTitle(it.title) !in pinnedNorms }
         val pinned = specs.map { (title, cover, spec) ->
@@ -310,6 +321,19 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        // 服务器、订阅、清单地址都随包内置（local.properties → BuildConfig）：第一次打开不用手输任何东西。
+        // 只在本地为空时补，已经填过/改过的值一律不覆盖。
+        if (prefs.serverUrl.isEmpty() && BuildConfig.DEFAULT_URL.isNotBlank()) {
+            prefs.serverUrl = BuildConfig.DEFAULT_URL
+        }
+        if (prefs.subscriptions().isEmpty() && BuildConfig.DEFAULT_SUBS.isNotBlank()) {
+            prefs.addSubscriptions(
+                BuildConfig.DEFAULT_SUBS.split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { Subscription(url = it) },
+            )
+        }
         UiSound.init(this)
         UiSound.enabled = prefs.soundEffects
         api = Api(prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL })
@@ -2922,12 +2946,17 @@ class MainActivity : Activity() {
 
     /* --------------------------------------------------------- 加一清单（jiayi.json） */
 
-    /** 清单地址：设置里填过就用填的，否则「服务器地址 + /jiayi.json」 */
-    private fun manifestUrl(): String {
-        val custom = prefs.manifestUrl
-        if (custom.isNotBlank()) return custom
+    /**
+     * 清单地址候选，按顺序试：设置里填的 → 随包内置的 → 「服务器地址 + /jiayi.json」。
+     * 自用版本内置地址就能用，不用在 App 里手输。
+     */
+    private fun manifestUrls(): List<String> {
+        val out = LinkedHashSet<String>()
+        prefs.manifestUrl.ifBlank { BuildConfig.MANIFEST_URL }
+            .takeIf { it.isNotBlank() }?.let { out.add(it) }
         val server = prefs.serverUrl.ifEmpty { BuildConfig.DEFAULT_URL }
-        return if (server.isBlank()) "" else server.trimEnd('/') + "/jiayi.json"
+        if (server.isNotBlank()) out.add(server.trimEnd('/') + "/jiayi.json")
+        return out.toList()
     }
 
     /** 启动图：清单给了 branding.splash 且已下载成功就用它，否则用内置插画 */
@@ -2970,7 +2999,8 @@ class MainActivity : Activity() {
     /** 清单里要联网的部分：订阅片源、启动图 */
     private fun applyManifestRemote(m: Manifest) {
         val subUrl = m.sourcesUrl
-        if (subUrl.isNotBlank()) {
+        // 清单自己就是从 sourcesUrl 拉回来的（比如把清单放在了订阅地址上）：再当成订阅拉一次只会空转
+        if (subUrl.isNotBlank() && subUrl !in manifestUrls()) {
             if (prefs.subscriptions().none { it.url == subUrl }) {
                 prefs.addSubscriptions(listOf(Subscription(url = subUrl, name = "清单片源")))
             }
@@ -3014,25 +3044,33 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 启动时后台拉一次清单：304 直接收工；断网或解析失败保留 last-good，不动本地数据。
+     * 启动时后台拉一次清单：按候选地址依次试，第一个能解析出来的就用它。
+     * 304 直接收工；全部失败（断网/404/解析失败）保留 last-good，不动本地数据。
      * 清单的 app 段是更新的唯一来源，所以哪怕 304 也要把缓存里的更新信息过一遍。
      */
     private fun refreshManifest() {
-        val url = manifestUrl()
+        val urls = manifestUrls()
         scope.launch {
-            if (url.isNotBlank()) {
-                val result = withContext(Dispatchers.IO) { ManifestLoader.fetch(url, prefs.manifestEtag) }
-                if (result != null && !result.notModified) {
-                    val parsed = ManifestParser.parse(result.body)
-                    if (parsed != null) {
-                        val pinnedBefore = manifest?.home?.pinned
+            if (urls.isNotEmpty()) {
+                val parsed = withContext(Dispatchers.IO) {
+                    var found: Manifest? = null
+                    for (url in urls) {
+                        val result = ManifestLoader.fetch(url, prefs.manifestEtag) ?: continue
+                        if (result.notModified) break
+                        val m = ManifestParser.parse(result.body) ?: continue
                         prefs.saveManifest(result.body, result.etag)
-                        applyManifestLocal(parsed)
-                        withContext(Dispatchers.IO) { applyManifestRemote(parsed) }
-                        // 置顶顺序变了才重画首页
-                        if (currentScreen == "recommend" && pinnedBefore != parsed.home?.pinned) {
-                            refreshRecommendSilently()
-                        }
+                        found = m
+                        break
+                    }
+                    found
+                }
+                if (parsed != null) {
+                    val pinnedBefore = manifest?.home?.pinned
+                    applyManifestLocal(parsed)
+                    withContext(Dispatchers.IO) { applyManifestRemote(parsed) }
+                    // 置顶变了才重画首页
+                    if (currentScreen == "recommend" && pinnedBefore != parsed.home?.pinned) {
+                        refreshRecommendSilently()
                     }
                 }
             }

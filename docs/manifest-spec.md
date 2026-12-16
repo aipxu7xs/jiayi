@@ -3,12 +3,13 @@
 一个静态 JSON 链接，App 启动时拉一次，拿到**片源、首页置顶、品牌图、家长默认值、应用更新**全部下发内容。
 服务端不需要任何接口，只要把这个文件放到 CDN 上。
 
-- 文件地址：`https://xiaonian.xin/jiayi.json`
+- 文件地址：`https://xiaonian.xin/jiayi.json`（实际地址由构建时的 `local.properties` → `dpadtv.manifestUrl` 决定，随包内置，App 里不用手输；App 还会依次尝试「服务器地址 + /jiayi.json」）
 - 编码：UTF-8 无 BOM
 - Content-Type：`application/json`
 - 体积：≤ 200KB
 - 缓存：建议 `Cache-Control: max-age=60` 并返回 `ETag`（App 会带 `If-None-Match`，304 直接收工）
 - **严禁放任何密钥、密码、Cookie、Token**
+- `sourcesUrl` 不要指向清单自己：清单放在订阅地址上时，App 会跳过这次订阅拉取（避免空转），片源请写进 `sources` 数组或另放一个订阅地址
 
 ## 通用规则
 
